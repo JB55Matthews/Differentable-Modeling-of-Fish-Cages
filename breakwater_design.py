@@ -22,8 +22,6 @@ H0 = 4.0
 # Topology optimization parameters
 MAX_HEIGHT = 2.5
 TARGET_VOLUME = 500.0  # Max total material to distribute
-VOL_PENALTY_WEIGHT = 0.0
-TV_PENALTY_WEIGHT = 10.0 # Encourages contiguous structures
 
 # Zones
 BUILD_START_X, BUILD_END_X = 80, 140
@@ -39,10 +37,8 @@ IMPACT_END_X = 160
 FACILITY_Y_START, FACILITY_Y_END = 30, 50
 IMPACT_MASK = jnp.zeros((NY, NX)).at[FACILITY_Y_START:FACILITY_Y_END, IMPACT_START_X:IMPACT_END_X].set(1.0)
 
-# @jax.jit
 def get_beach_state():
-    params = SimParams(nx=NX, ny=NY, dx=DX, dy=DY, dt=DT, g=G, rho=1000.0,
-                       boundary_type=1, use_nh=False)
+    params = SimParams(dx=DX, dy=DY, dt=DT, g=G)
 
     # Sloping beach bathymetry
     x_grid = jnp.arange(NX) * DX
@@ -63,14 +59,8 @@ def get_beach_state():
     # Protected structure (e.g., a high sea wall marking the inland zone)
     h_static = h_static.at[:, PROTECT_START_X:].set(-2.0)
 
-    state = SimState.create(nx=NX, ny=NY).replace(h=h_static)
+    return SimState.create(nx=NX, ny=NY).replace(h=h_static), params
 
-    return state.replace(
-        u=jnp.zeros((NY, NX+1)), v=jnp.zeros((NY+1, NX)),
-        q=jnp.zeros((NY, NX)), w_s=jnp.zeros((NY, NX)), w_b=jnp.zeros((NY, NX))
-    ), params
-
-# @jax.jit
 def init_soliton(state, amplitude=1.2):
     x_c = (jnp.arange(NX) + 0.5) * DX
     X_c, _ = jnp.meshgrid(x_c, jnp.arange(NY) * DY)
@@ -84,14 +74,11 @@ def init_soliton(state, amplitude=1.2):
     u_val = c * eta_u / (H0 + eta_u)
     return state.replace(zeta=eta, u=u_val)
 
-# @jax.jit
 def run_topology_optimization():
-    # aegir.configure(use_x64=False, output_dir="jason/results/design")
-    print("--- AegirJAX: Continuous topology optimization ---")
+    print("--- Continuous topology optimization ---")
     base_state, params = get_beach_state()
 
-    # Enable the smooth differentiable wet-dry flag here (otherwise the gradient is zero in the dry zone)
-    solver = Solver(params, use_smooth_wet_dry=True)
+    solver = Solver(params)
     state_init = init_soliton(base_state)
 
     EPOCHS = 1
@@ -104,7 +91,7 @@ def run_topology_optimization():
         wave_energy = next_state.zeta ** 2
         return next_state, wave_energy
 
-    # A standard 3x3 Gaussian-like blur kernel
+    # A standard 5x5 Gaussian-like blur kernel
     SMOOTH_KERNEL = jnp.array([
         [1, 4,  7,  4,  1],
         [4, 16, 26, 16, 4],
@@ -113,12 +100,11 @@ def run_topology_optimization():
         [1, 4,  7,  4,  1]
     ]) / 273.0
 
-    # @jax.jit
     def loss_fn(logits):
         # Calculate linear density (0.0 to 1.0)
         raw_density = jax.nn.sigmoid(logits) * BUILD_ZONE
 
-        # Apply Density Filter (Fix: removed the extra .signal)
+        # Apply Density Filter
         density = convolve2d(raw_density, SMOOTH_KERNEL, mode='same')
 
         # Physical height uses density^3
@@ -145,19 +131,12 @@ def run_topology_optimization():
         return jnp.nan_to_num(total_loss, nan=1e9), (h_added, impact_loss, current_volume)
 
     # Initialize flat logits (-3.0 means roughly zero initial material)
-    key = jax.random.PRNGKey(42)
-    # Mean of -3.0, with +/- 0.5 noise
     init_logits = jnp.ones((NY, NX)) * -3.0
 
     # Place a solid block in the build zone in front of the facility (logits = 1.0)
     # Density will be high enough here to act as a wall from iteration 0
     init_logits = init_logits.at[15:65, BUILD_START_X+10:BUILD_END_X-10].set(1.0)
 
-    # lr_schedule = optax.exponential_decay(
-    #     init_value=0.05,
-    #     transition_steps=1000,
-    #     decay_rate=0.85
-    # )
     optimizer = optax.chain(
         optax.clip_by_global_norm(1.0),
         optax.adam(optax.cosine_decay_schedule(0.05, decay_steps=EPOCHS, alpha=0.01))
@@ -166,10 +145,9 @@ def run_topology_optimization():
     opt_state = optimizer.init(init_logits)
     curr_logits = init_logits
 
-    history = {'h_added': [], 'loss': [], 'impact': [], 'volume': []}
+    history = {'h_added': [], 'impact': [], 'volume': []}
 
     for i in range(EPOCHS):
-        print("iter")
         (loss, (h_added, impact, vol)), grads = jax.value_and_grad(loss_fn, has_aux=True)(curr_logits)
 
         max_grad = jnp.max(jnp.abs(grads))
@@ -178,7 +156,6 @@ def run_topology_optimization():
         curr_logits = optax.apply_updates(curr_logits, updates)
 
         # Save diagnostics
-        history['loss'].append(loss)
         history['impact'].append(impact)
         history['volume'].append(vol)
 
@@ -188,7 +165,7 @@ def run_topology_optimization():
         if i % 10 == 0:
             print(f"Iter {i:03d} | Loss: {loss:.2e} | Impact: {impact:.2e} | Vol: {vol:.1f} | Max Grad: {max_grad:.2e}")
 
-    return history, get_beach_state()[0]
+    return history, base_state
 
 def plot_topology_results(history, base_state):
     fig = plt.figure(figsize=(15, 8))
@@ -241,8 +218,6 @@ def plot_topology_results(history, base_state):
     ax_vol.grid(True, alpha=0.3)
 
     plt.tight_layout()
-    # save_path = aegir.get_path("breakwater_design_topological_optimization.png")
-    # plt.savefig(save_path, dpi=150)
     plt.savefig("breakwater_design_topological_optimization.png", dpi=150)
     plt.show()
 
