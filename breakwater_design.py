@@ -1,3 +1,5 @@
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 from jax.scipy.signal import convolve2d
@@ -16,6 +18,7 @@ NX, NY = 200, 80
 DX, DY = 1.0, 1.0
 DT = 0.0025
 STEPS = 10000
+EPOCHS = 1
 G = 9.81
 H0 = 4.0
 
@@ -36,6 +39,15 @@ IMPACT_END_X = 160
 # Protect a specific target in the center of the coastline
 FACILITY_Y_START, FACILITY_Y_END = 30, 50
 IMPACT_MASK = jnp.zeros((NY, NX)).at[FACILITY_Y_START:FACILITY_Y_END, IMPACT_START_X:IMPACT_END_X].set(1.0)
+
+# A standard 5x5 Gaussian-like blur kernel
+SMOOTH_KERNEL = jnp.array([
+    [1, 4,  7,  4,  1],
+    [4, 16, 26, 16, 4],
+    [7, 26, 41, 26, 7],
+    [4, 16, 26, 16, 4],
+    [1, 4,  7,  4,  1]
+]) / 273.0
 
 @jax.jit
 def build_beach_bathymetry():
@@ -84,24 +96,15 @@ def run_topology_optimization():
     solver = Solver(params)
     state_init = init_soliton(base_state)
 
-    EPOCHS = 1
-
     @jax.checkpoint
-    def step_fn(state, _):
+    def step_fn(carry, _):
+        state, impact_sum = carry
         next_state = solver.step(state)
         # Use zeta^2 (potential energy proxy) instead of depth D
         # This provides a non-zero gradient whenever the wave reaches the shallow zone
         wave_energy = next_state.zeta ** 2
-        return next_state, wave_energy
-
-    # A standard 5x5 Gaussian-like blur kernel
-    SMOOTH_KERNEL = jnp.array([
-        [1, 4,  7,  4,  1],
-        [4, 16, 26, 16, 4],
-        [7, 26, 41, 26, 7],
-        [4, 16, 26, 16, 4],
-        [1, 4,  7,  4,  1]
-    ]) / 273.0
+        impact_sum = impact_sum + jnp.sum(wave_energy * IMPACT_MASK)
+        return (next_state, impact_sum), None
 
     def loss_fn(logits):
         # Calculate linear density (0.0 to 1.0)
@@ -117,10 +120,11 @@ def run_topology_optimization():
         state_sim = state_init.replace(h=state_init.h - h_added)
 
         # Simulate Forward
-        _, D_hist = jax.lax.scan(step_fn, state_sim, None, length=STEPS)
+        impact_init = jnp.array(0.0, dtype=state_sim.zeta.dtype)
+        (_, impact_sum), _ = jax.lax.scan(step_fn, (state_sim, impact_init), None, length=STEPS)
 
         # Objectives
-        impact_loss = jnp.sum(D_hist * IMPACT_MASK) * 0.01
+        impact_loss = impact_sum * 0.01
 
         # Constraint
         current_volume = jnp.sum(density * MAX_HEIGHT * DX * DY)
@@ -145,32 +149,45 @@ def run_topology_optimization():
         optax.adam(optax.cosine_decay_schedule(0.05, decay_steps=EPOCHS, alpha=0.01))
     )
 
-    @jax.jit
+    loss_and_grad = jax.value_and_grad(loss_fn, has_aux=True)
+
     def train_step(logits, opt_state):
-        (loss, (h_added, impact, vol)), grads = jax.value_and_grad(loss_fn, has_aux=True)(logits)
+        (loss, (h_added, impact, vol)), grads = loss_and_grad(logits)
         max_grad = jnp.max(jnp.abs(grads))
         updates, opt_state = optimizer.update(grads, opt_state, logits)
         logits = optax.apply_updates(logits, updates)
         return logits, opt_state, loss, h_added, impact, vol, max_grad
 
+    @partial(jax.jit, donate_argnums=(0, 1))
+    def optimize_epochs(logits, opt_state):
+        def epoch_step(carry, _):
+            logits, opt_state = carry
+            logits, opt_state, loss, h_added, impact, vol, max_grad = train_step(logits, opt_state)
+            return (logits, opt_state), (loss, h_added, impact, vol, max_grad)
+
+        (logits, opt_state), history = jax.lax.scan(
+            epoch_step,
+            (logits, opt_state),
+            None,
+            length=EPOCHS
+        )
+        loss_hist, h_added_hist, impact_hist, volume_hist, max_grad_hist = history
+        return logits, opt_state, loss_hist, h_added_hist, impact_hist, volume_hist, max_grad_hist
+
     opt_state = optimizer.init(init_logits)
-    curr_logits = init_logits
+    _, _, loss_hist, h_added_hist, impact_hist, volume_hist, max_grad_hist = optimize_epochs(
+        init_logits,
+        opt_state
+    )
 
-    history = {'h_added': [], 'impact': [], 'volume': []}
+    for i in range(0, EPOCHS, 10):
+        loss = loss_hist[i]
+        impact = impact_hist[i]
+        vol = volume_hist[i]
+        max_grad = max_grad_hist[i]
+        print(f"Iter {i:03d} | Loss: {loss:.2e} | Impact: {impact:.2e} | Vol: {vol:.1f} | Max Grad: {max_grad:.2e}")
 
-    for i in range(EPOCHS):
-        curr_logits, opt_state, loss, h_added, impact, vol, max_grad = train_step(curr_logits, opt_state)
-
-        # Save diagnostics
-        history['impact'].append(impact)
-        history['volume'].append(vol)
-
-        # Save the bathymetry (every iteration to be safe for plotting)
-        history['h_added'].append(h_added)
-
-        if i % 10 == 0:
-            print(f"Iter {i:03d} | Loss: {loss:.2e} | Impact: {impact:.2e} | Vol: {vol:.1f} | Max Grad: {max_grad:.2e}")
-
+    history = {'h_added': h_added_hist, 'impact': impact_hist, 'volume': volume_hist}
     return history, base_state
 
 def plot_topology_results(history, base_state):
