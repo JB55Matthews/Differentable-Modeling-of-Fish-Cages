@@ -1,3 +1,5 @@
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 
@@ -7,6 +9,7 @@ from sim_state import SimState
 class kernels_2d:
 
   # --- Physics Components ---
+  @partial(jax.jit, static_argnums=0, static_argnames=("axis",))
   def compute_mca_flux_axis(self, u_vec, z_vec, h_vec, axis=1):
       """
       Vectorized MCA Flux, Eqns. (22)-(25).
@@ -58,12 +61,14 @@ class kernels_2d:
 
       return Up, Un
 
+  @partial(jax.jit, static_argnums=0)
   def update_wet_dry(self, state: SimState, params: SimParams, steepness: float = 100.0) -> SimState:
       # Follows Section 3.3 of the paper
       D = state.h + state.zeta
       new_wet = jax.nn.sigmoid(steepness * (D - params.min_depth))
       return state.replace(is_wet=new_wet)
 
+  @partial(jax.jit, static_argnums=0)
   def predict_momentum(self, state: SimState, params: SimParams) -> SimState:
       # Predictor step for hydrostatic momentum, Eqns. (18) and (19)
       u, v = state.u, state.v
@@ -139,6 +144,7 @@ class kernels_2d:
 
       return state.replace(u=u_new * mask_x, v=v_new * mask_y)
 
+  @partial(jax.jit, static_argnums=0)
   def update_continuity(self, state: SimState, params: SimParams) -> SimState:
       # Integration of continuity equation, Eqn. (12)
       u, v = state.u, state.v

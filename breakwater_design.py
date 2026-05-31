@@ -37,10 +37,8 @@ IMPACT_END_X = 160
 FACILITY_Y_START, FACILITY_Y_END = 30, 50
 IMPACT_MASK = jnp.zeros((NY, NX)).at[FACILITY_Y_START:FACILITY_Y_END, IMPACT_START_X:IMPACT_END_X].set(1.0)
 
-def get_beach_state():
-    params = SimParams(dx=DX, dy=DY, dt=DT, g=G)
-
-    # Sloping beach bathymetry
+@jax.jit
+def build_beach_bathymetry():
     x_grid = jnp.arange(NX) * DX
 
     # Slope starts flat at H0, then slopes up to the protected area
@@ -57,10 +55,15 @@ def get_beach_state():
     h_static = jnp.broadcast_to(h_profile, (NY, NX)).copy()
 
     # Protected structure (e.g., a high sea wall marking the inland zone)
-    h_static = h_static.at[:, PROTECT_START_X:].set(-2.0)
+    return h_static.at[:, PROTECT_START_X:].set(-2.0)
+
+def get_beach_state():
+    params = SimParams(dx=DX, dy=DY, dt=DT, g=G)
+    h_static = build_beach_bathymetry()
 
     return SimState.create(nx=NX, ny=NY).replace(h=h_static), params
 
+@jax.jit
 def init_soliton(state, amplitude=1.2):
     x_c = (jnp.arange(NX) + 0.5) * DX
     X_c, _ = jnp.meshgrid(x_c, jnp.arange(NY) * DY)
@@ -114,7 +117,7 @@ def run_topology_optimization():
         state_sim = state_init.replace(h=state_init.h - h_added)
 
         # Simulate Forward
-        _, D_hist = jax.lax.scan(step_fn, state_sim, jnp.zeros(STEPS))
+        _, D_hist = jax.lax.scan(step_fn, state_sim, None, length=STEPS)
 
         # Objectives
         impact_loss = jnp.sum(D_hist * IMPACT_MASK) * 0.01
@@ -142,18 +145,21 @@ def run_topology_optimization():
         optax.adam(optax.cosine_decay_schedule(0.05, decay_steps=EPOCHS, alpha=0.01))
     )
 
+    @jax.jit
+    def train_step(logits, opt_state):
+        (loss, (h_added, impact, vol)), grads = jax.value_and_grad(loss_fn, has_aux=True)(logits)
+        max_grad = jnp.max(jnp.abs(grads))
+        updates, opt_state = optimizer.update(grads, opt_state, logits)
+        logits = optax.apply_updates(logits, updates)
+        return logits, opt_state, loss, h_added, impact, vol, max_grad
+
     opt_state = optimizer.init(init_logits)
     curr_logits = init_logits
 
     history = {'h_added': [], 'impact': [], 'volume': []}
 
     for i in range(EPOCHS):
-        (loss, (h_added, impact, vol)), grads = jax.value_and_grad(loss_fn, has_aux=True)(curr_logits)
-
-        max_grad = jnp.max(jnp.abs(grads))
-
-        updates, opt_state = optimizer.update(grads, opt_state, curr_logits)
-        curr_logits = optax.apply_updates(curr_logits, updates)
+        curr_logits, opt_state, loss, h_added, impact, vol, max_grad = train_step(curr_logits, opt_state)
 
         # Save diagnostics
         history['impact'].append(impact)
