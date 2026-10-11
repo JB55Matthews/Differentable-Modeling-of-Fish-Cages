@@ -19,16 +19,24 @@ def create_params():
         g=BreakwaterConfig.G,
         nu_v=0.001,
         nu_h=0.1,
+        open_x_boundary=BreakwaterConfig.OPEN_X_BOUNDARY,
+        sponge_cells=BreakwaterConfig.SPONGE_CELLS,
+        sponge_rate=BreakwaterConfig.SPONGE_RATE,
     )
 
 
 @jax.jit
 def build_bathymetry():
-    """Linear slope across the entire submerged domain."""
-    x_grid = jnp.arange(BreakwaterConfig.NX) * BreakwaterConfig.DX
-    min_depth = 0.5
-    h_profile = BreakwaterConfig.H0 - (BreakwaterConfig.H0 - min_depth) * x_grid / ((BreakwaterConfig.NX - 1) * BreakwaterConfig.DX)
-    return jnp.broadcast_to(h_profile, (BreakwaterConfig.NY, BreakwaterConfig.NX)).copy()
+    """Mild planar seabed slope from 12 m to 9 m water depth."""
+    x = (jnp.arange(BreakwaterConfig.NX) + 0.5) * BreakwaterConfig.DX
+    domain_x = BreakwaterConfig.NX * BreakwaterConfig.DX
+    h_profile = BreakwaterConfig.H0 + (
+        BreakwaterConfig.H_SHALLOW - BreakwaterConfig.H0
+    ) * x / domain_x
+    return jnp.broadcast_to(
+        h_profile[None, :],
+        (BreakwaterConfig.NY, BreakwaterConfig.NX),
+    ).copy()
 
 
 def create_initial_state(params):
@@ -37,8 +45,7 @@ def create_initial_state(params):
 
 
 @partial(jax.jit, static_argnums=(1,))
-def init_soliton_3d(state, params, amplitude=1.0, x0=20.0):
-    """Soliton wave with depth-uniform velocity profile."""
+def init_soliton_3d(state, params, amplitude=BreakwaterConfig.WAVE_AMPLITUDE, x0=BreakwaterConfig.WAVE_X0):
     x_c = (jnp.arange(BreakwaterConfig.NX) + 0.5) * BreakwaterConfig.DX
     X_c, _ = jnp.meshgrid(x_c, jnp.arange(BreakwaterConfig.NY) * BreakwaterConfig.DY)
     k = jnp.sqrt(3.0 * amplitude / (4.0 * BreakwaterConfig.H0**3))

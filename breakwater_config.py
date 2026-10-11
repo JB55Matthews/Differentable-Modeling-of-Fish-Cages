@@ -2,16 +2,26 @@ import jax.numpy as jnp
 
 
 class BreakwaterConfig:
-    """Application constants for the breakwater design example."""
+    """Application constants for the reference fish-farm scenario."""
 
-    NX = 150
-    NY = 60
-    NZ = 5
+    NX = 300
+    NY = 80
+    NZ = 12
     DX = 1.0
     DY = 1.0
-    DT = 0.002
+    DT = 0.02
     G = 9.81
-    H0 = 5.0
+    H0 = 12.0
+    H_SHALLOW = 9.0
+
+    # Baseline case: one moderate solitary wave travelling over a mild slope.
+    WAVE_AMPLITUDE = 1.5
+    WAVE_X0 = 75.0
+
+    # Offshore boundary: radiate through x=max and damp the final grid cells.
+    OPEN_X_BOUNDARY = True
+    SPONGE_CELLS = 30
+    SPONGE_RATE = 1.5
 
     BUILD_START_X = 50
     BUILD_END_X = 90

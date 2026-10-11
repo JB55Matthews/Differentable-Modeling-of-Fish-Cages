@@ -32,7 +32,9 @@ These files configure and run the breakwater/fish-farm problem around the core:
 - `visualization_3d.py`
 - `breakwater_design.py`
 - `fish_farm.py`
-- `simulation_3d.py`
+- `fish_farm_dynamics.py`
+- `fish_farm_visualization.py`
+- `fish_farm_dynamics_visualization.py`
 
 New fish-farm physics should live in application-layer modules unless it changes
 the governing water equations themselves.

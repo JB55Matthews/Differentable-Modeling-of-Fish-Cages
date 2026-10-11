@@ -5,6 +5,7 @@ import numpy as np
 
 from breakwater_config import BreakwaterConfig
 from breakwater_setup import build_bathymetry
+from fish_farm_dynamics_visualization import FishCageDynamicsVisualizer
 
 
 class BreakwaterVisualizer3D:
@@ -85,54 +86,7 @@ class BreakwaterVisualizer3D:
         x = np.arange(BreakwaterConfig.NX) * BreakwaterConfig.DX
         nz = params.nz
         y_slice = BreakwaterConfig.NY // 2
-
-        def plot_xsection(ax, snap):
-            u_xz = snap["u_all"][:, y_slice, :-1]
-            eta_slice = snap["eta"][y_slice, :]
-            h_slice = h_bathy[y_slice, :]
-            D_slice = np.maximum(h_slice + eta_slice, 0.01)
-
-            sigma_edges = -np.arange(nz + 1) / nz
-            x_cell_edges = np.concatenate([x - BreakwaterConfig.DX / 2, [x[-1] + BreakwaterConfig.DX / 2]])
-            D_edges = np.interp(x_cell_edges, x, D_slice)
-            eta_edges = np.interp(x_cell_edges, x, eta_slice)
-            z_edges = eta_edges[None, :] + sigma_edges[:, None] * D_edges[None, :]
-            x_mesh = np.broadcast_to(x_cell_edges[None, :], z_edges.shape)
-
-            vmax = max(np.abs(u_xz).max(), 0.01)
-            im = ax.pcolormesh(
-                x_mesh,
-                z_edges,
-                u_xz,
-                cmap="RdBu_r",
-                vmin=-vmax,
-                vmax=vmax,
-                shading="flat",
-            )
-            ax.fill_between(x, -h_bathy[y_slice, :], -BreakwaterConfig.H0 - 1, color="sienna", alpha=0.7)
-            ax.plot(x, eta_slice, "k-", lw=1.5)
-            ax.set_xlabel("x (m)")
-            ax.set_ylabel("z (m)")
-            ax.set_ylim(-BreakwaterConfig.H0 - 0.5, 2)
-            return im
-
-        n_show = min(6, n_snaps)
-        indices = np.linspace(0, n_snaps - 1, n_show, dtype=int)
-        fig1, axes1 = plt.subplots(2, 3, figsize=(18, 10))
-        fig1.suptitle("Velocity cross-section at y=NY/2", fontsize=14)
-
-        for idx, t_idx in enumerate(indices):
-            ax = axes1.flat[idx]
-            im = plot_xsection(ax, snapshots[t_idx])
-            ax.set_title(f"Step {snapshots[t_idx]['step']}")
-            plt.colorbar(im, ax=ax, label="u (m/s)")
-
-        for idx in range(n_show, 6):
-            axes1.flat[idx].set_visible(False)
-
-        plt.tight_layout()
-        plt.savefig("sim3d_vertical_xsection.png", dpi=150)
-        plt.show()
+        cage_visualizer = FishCageDynamicsVisualizer()
 
         n_frames = min(n_snaps, 12)
         frame_indices = np.linspace(0, n_snaps - 1, n_frames, dtype=int)
@@ -168,6 +122,24 @@ class BreakwaterVisualizer3D:
                 vmax=vmax,
                 shading="flat",
             )
+            if "cage_positions" in snap:
+                cage_visualizer.draw_snapshot_xsection(
+                    ax,
+                    snap,
+                    show_initial=(idx == n_frames - 1),
+                )
+            elif "farm_net_3d" in snap:
+                net_xz = np.ma.masked_less_equal(snap["farm_net_3d"][:, y_slice, :], 0.0)
+                ax.pcolormesh(
+                    x_mesh,
+                    z_edges,
+                    net_xz,
+                    cmap="Greens",
+                    vmin=0.0,
+                    vmax=1.0,
+                    alpha=0.45,
+                    shading="flat",
+                )
             ax.fill_between(x, -h_slice, -BreakwaterConfig.H0 - 1, color="sienna", alpha=0.7)
             ax.plot(x, eta_slice, "k-", lw=1)
             ax.set_title(f"t = {snap['step'] * BreakwaterConfig.DT:.1f} s", fontsize=9)
@@ -180,6 +152,9 @@ class BreakwaterVisualizer3D:
         plt.tight_layout()
         plt.savefig("sim3d_time_evolution.png", dpi=150)
         plt.show()
+
+        if "cage_positions" in snapshots[-1]:
+            cage_visualizer.plot_motion(snapshots)
 
 
 def plot_optimization_results(history, base_state):

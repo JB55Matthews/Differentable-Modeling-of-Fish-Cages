@@ -14,3 +14,6 @@ class SimParams3D:
     min_depth: float = 1e-3
     nu_v: float = 0.01  # vertical eddy viscosity (m^2/s)
     nu_h: float = 0.0   # horizontal diffusion (m^2/s), 0 = off
+    open_x_boundary: bool = False
+    sponge_cells: int = 0
+    sponge_rate: float = 0.0

@@ -1,213 +1,236 @@
-"""Fish farm cage model coupled to the 3D hydrodynamic solver.
+"""Fish-farm geometry and grid masks.
 
-Cylindrical net-pen cage anchored to the seabed by mooring lines.
-The cage is passive (no feedback on flow) — it responds to drag forces
-from the 3D velocity field and restoring forces from mooring springs.
-
-All state is plain JAX arrays for compatibility with jax.lax.scan.
+The main API intentionally contains no hydrodynamic source terms. It defines
+where cages are on the solver grid so future forcing and diagnostics can use
+the same regions without modifying the core 3D solver. Moving structural
+physics is implemented separately in ``fish_farm_dynamics.py``.
 """
+
+from dataclasses import dataclass
+
+import chex
 import jax.numpy as jnp
+from flax import struct
+
+from sim_params_3d import SimParams3D
 
 
-# ---------------------------------------------------------------------------
-# Cage geometry creation (called once at init, outside JIT)
-# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class CageGeometry:
+    """Fixed cylindrical cage description in physical metres."""
 
-def create_cage(center_x, center_y, radius, draft, n_circ=16, n_depth=4,
-                n_anchors=6, anchor_radius=None, water_depth=5.0):
-    """Create cage geometry and return initial state arrays.
+    cage_id: int
+    center_x: float
+    center_y: float
+    radius: float
+    draft: float
+    net_thickness: float = 1.0
+    top_depth: float = 0.0
+    include_bottom: bool = True
 
-    Returns dict with:
-      positions: (n_nodes, 3) initial node positions
-      velocities: (n_nodes, 3) initial velocities (zeros)
-      anchor_pos: (n_anchors, 3) fixed anchor positions on seabed
-      rest_lengths: (n_anchors,) rest length of each mooring line
-      anchor_node_ids: (n_anchors,) which waterline node each anchor connects to
-      params: dict of scalar cage parameters
-    """
-    if anchor_radius is None:
-        anchor_radius = radius * 1.5
+    def __post_init__(self):
+        if self.cage_id <= 0:
+            raise ValueError("cage_id must be positive so 0 can mean no cage.")
+        if self.radius <= 0.0:
+            raise ValueError("radius must be positive.")
+        if self.draft <= 0.0:
+            raise ValueError("draft must be positive.")
+        if self.net_thickness <= 0.0:
+            raise ValueError("net_thickness must be positive.")
+        if self.top_depth < 0.0:
+            raise ValueError("top_depth must be measured positive downward.")
 
-    theta = jnp.linspace(0, 2 * jnp.pi, n_circ, endpoint=False)
-    z_levels = jnp.linspace(0, -draft, n_depth)
-
-    theta_grid, z_grid = jnp.meshgrid(theta, z_levels)
-    theta_flat = theta_grid.flatten()
-    z_flat = z_grid.flatten()
-
-    x = center_x + radius * jnp.cos(theta_flat)
-    y = center_y + radius * jnp.sin(theta_flat)
-    positions = jnp.stack([x, y, z_flat], axis=-1)
-    velocities = jnp.zeros_like(positions)
-
-    # Anchor positions on seabed
-    anchor_theta = jnp.linspace(0, 2 * jnp.pi, n_anchors, endpoint=False)
-    ax = center_x + anchor_radius * jnp.cos(anchor_theta)
-    ay = center_y + anchor_radius * jnp.sin(anchor_theta)
-    az = jnp.full(n_anchors, -water_depth)
-    anchor_pos = jnp.stack([ax, ay, az], axis=-1)
-
-    # Each anchor connects to nearest waterline node (top ring)
-    anchor_node_ids = jnp.arange(n_anchors) * (n_circ // n_anchors)
-    anchor_node_ids = jnp.clip(anchor_node_ids, 0, n_circ - 1)
-
-    # Rest lengths = initial distance from anchor to connected node
-    connected = positions[anchor_node_ids]
-    rest_lengths = jnp.linalg.norm(connected - anchor_pos, axis=-1)
-
-    params = {
-        'n_circ': n_circ,
-        'n_depth': n_depth,
-        'n_anchors': n_anchors,
-        'radius': radius,
-        'draft': draft,
-        'center_x': center_x,
-        'center_y': center_y,
-        'net_solidity': 0.2,
-        'drag_cd': 1.2,
-        'stiffness': 800.0,
-        'damping': 5.0,
-        'mass_per_node': 50.0,
-    }
-
-    return {
-        'positions': positions,
-        'velocities': velocities,
-        'anchor_pos': anchor_pos,
-        'rest_lengths': rest_lengths,
-        'anchor_node_ids': anchor_node_ids,
-        'params': params,
-    }
+    @property
+    def bottom_depth(self) -> float:
+        return self.top_depth + self.draft
 
 
-# ---------------------------------------------------------------------------
-# Flow interpolation
-# ---------------------------------------------------------------------------
+@struct.dataclass
+class FishFarmMasks:
+    """Cage regions represented on the 3D solver grid."""
 
-def interpolate_flow(sim_state, sim_params, cage_positions):
-    """C-grid-aware interpolation of 3D flow at cage node positions.
-
-    On a C-grid, u lives at x-faces (x = i*dx) and v lives at y-faces
-    (y = j*dy), while eta/h are at cell centers (x = (i+0.5)*dx).
-    We interpolate properly accounting for these offsets.
-    """
-    x = cage_positions[:, 0]
-    y = cage_positions[:, 1]
-    z = cage_positions[:, 2]
-
-    # Cell-center indices for eta/h (centers at x=(i+0.5)*dx, y=(j+0.5)*dy)
-    xi_c = jnp.clip((x / sim_params.dx - 0.5).astype(int), 0, sim_params.nx - 1)
-    yi_c = jnp.clip((y / sim_params.dy - 0.5).astype(int), 0, sim_params.ny - 1)
-
-    local_h = sim_state.h[yi_c, xi_c]
-    local_eta = sim_state.eta[yi_c, xi_c]
-    D = jnp.maximum(local_h + local_eta, 0.01)
-
-    sigma = jnp.clip((z - local_eta) / D, -1.0, 0.0)
-    ki = jnp.clip((-sigma * sim_params.nz - 0.5).astype(int), 0, sim_params.nz - 1)
-
-    # u lives at x-faces: x = i*dx, so u-index = round(x/dx)
-    xi_u = jnp.clip((x / sim_params.dx + 0.5).astype(int), 0, sim_params.nx)
-    u_vals = sim_state.u[ki, yi_c, xi_u]
-
-    # v lives at y-faces: y = j*dy, so v-index = round(y/dy)
-    yi_v = jnp.clip((y / sim_params.dy + 0.5).astype(int), 0, sim_params.ny)
-    v_vals = sim_state.v[ki, yi_v, xi_c]
-
-    # omega at cell centers (layer interfaces)
-    ki_o = jnp.clip(ki, 0, sim_params.nz)
-    w_vals = sim_state.omega[ki_o, yi_c, xi_c] * D
-
-    return jnp.stack([u_vals, v_vals, w_vals], axis=-1)
+    interior_2d: chex.Array       # shape (ny, nx)
+    net_2d: chex.Array            # shape (ny, nx)
+    cage_id_2d: chex.Array        # shape (ny, nx), 0 means no cage
+    interior_3d: chex.Array       # shape (nz, ny, nx)
+    side_net_3d: chex.Array       # shape (nz, ny, nx)
+    bottom_net_3d: chex.Array     # shape (nz, ny, nx)
+    net_3d: chex.Array            # shape (nz, ny, nx)
+    cage_id_3d: chex.Array        # shape (nz, ny, nx), 0 means no cage
+    u_net_mask: chex.Array        # shape (nz, ny, nx + 1)
+    v_net_mask: chex.Array        # shape (nz, ny + 1, nx)
 
 
-# ---------------------------------------------------------------------------
-# Force computation
-# ---------------------------------------------------------------------------
+class FishFarmLayout:
+    """Collection of fixed cages that can be rasterized onto a solver grid."""
 
-def compute_drag_force(cage_positions, cage_velocities, flow_velocity, cage_params):
-    """Hydrodynamic drag: F = 0.5 * rho * Cd * A_node * |u_rel| * u_rel"""
-    rho = 1025.0
-    u_rel = flow_velocity - cage_velocities
-    speed = jnp.linalg.norm(u_rel, axis=-1, keepdims=True)
+    def __init__(self, cages):
+        self.cages = tuple(cages)
+        if not self.cages:
+            raise ValueError("FishFarmLayout requires at least one cage.")
 
-    n_nodes = cage_positions.shape[0]
-    circumference = 2 * jnp.pi * cage_params['radius']
-    total_area = circumference * cage_params['draft'] * cage_params['net_solidity']
-    area_per_node = total_area / n_nodes
+        cage_ids = [cage.cage_id for cage in self.cages]
+        if len(cage_ids) != len(set(cage_ids)):
+            raise ValueError("Each cage_id must be unique.")
 
-    return 0.5 * rho * cage_params['drag_cd'] * area_per_node * speed * u_rel
+    @classmethod
+    def single_cage(
+        cls,
+        center_x: float,
+        center_y: float,
+        radius: float,
+        draft: float,
+        net_thickness: float = 1.0,
+        cage_id: int = 1,
+        include_bottom: bool = True,
+    ):
+        """Create a layout containing one cylindrical cage."""
+        return cls((
+            CageGeometry(
+                cage_id=cage_id,
+                center_x=center_x,
+                center_y=center_y,
+                radius=radius,
+                draft=draft,
+                net_thickness=net_thickness,
+                include_bottom=include_bottom,
+            ),
+        ))
+
+    @classmethod
+    def rectangular_farm(
+        cls,
+        origin_x: float,
+        origin_y: float,
+        rows: int,
+        cols: int,
+        spacing_x: float,
+        spacing_y: float,
+        radius: float,
+        draft: float,
+        net_thickness: float = 1.0,
+        include_bottom: bool = True,
+    ):
+        """Create a regular farm layout for later multi-cage studies."""
+        if rows <= 0 or cols <= 0:
+            raise ValueError("rows and cols must be positive.")
+
+        cages = []
+        cage_id = 1
+        for row in range(rows):
+            for col in range(cols):
+                cages.append(
+                    CageGeometry(
+                        cage_id=cage_id,
+                        center_x=origin_x + col * spacing_x,
+                        center_y=origin_y + row * spacing_y,
+                        radius=radius,
+                        draft=draft,
+                        net_thickness=net_thickness,
+                        include_bottom=include_bottom,
+                    )
+                )
+                cage_id += 1
+        return cls(cages)
+
+    def build_masks(self, params: SimParams3D, h: chex.Array | None = None) -> FishFarmMasks:
+        """Rasterize cage geometry to cell-centred and velocity-face masks.
+
+        Depth is measured positive downward from the free surface. If bathymetry
+        is supplied, sigma-layer depths use the local depth; otherwise the
+        deepest cage bottom is used as a uniform fallback depth.
+        """
+        x = (jnp.arange(params.nx) + 0.5) * params.dx
+        y = (jnp.arange(params.ny) + 0.5) * params.dy
+        x_grid, y_grid = jnp.meshgrid(x, y)
+
+        if h is None:
+            fallback_depth = max(cage.bottom_depth for cage in self.cages)
+            h = jnp.full((params.ny, params.nx), fallback_depth)
+
+        sigma_centres = (jnp.arange(params.nz) + 0.5) / params.nz
+        depth_3d = sigma_centres[:, None, None] * h[None, :, :]
+
+        interior_2d = jnp.zeros((params.ny, params.nx), dtype=jnp.float32)
+        net_2d = jnp.zeros_like(interior_2d)
+        cage_id_2d = jnp.zeros((params.ny, params.nx), dtype=jnp.int32)
+        interior_3d = jnp.zeros((params.nz, params.ny, params.nx), dtype=jnp.float32)
+        side_net_3d = jnp.zeros_like(interior_3d)
+        bottom_net_3d = jnp.zeros_like(interior_3d)
+        cage_id_3d = jnp.zeros((params.nz, params.ny, params.nx), dtype=jnp.int32)
+
+        layer_thickness = h[None, :, :] / params.nz
+
+        for cage in self.cages:
+            radial_distance = jnp.sqrt(
+                (x_grid - cage.center_x) ** 2 + (y_grid - cage.center_y) ** 2
+            )
+            inside_radius = radial_distance <= cage.radius
+            side_annulus = jnp.abs(radial_distance - cage.radius) <= 0.5 * cage.net_thickness
+            in_draft = (depth_3d >= cage.top_depth) & (depth_3d <= cage.bottom_depth)
+            bottom_layer = (
+                jnp.abs(depth_3d - cage.bottom_depth)
+                <= jnp.maximum(0.5 * layer_thickness, 0.5 * cage.net_thickness)
+            )
+
+            cage_interior_2d = inside_radius.astype(jnp.float32)
+            cage_net_2d = (side_annulus | (inside_radius & cage.include_bottom)).astype(jnp.float32)
+            cage_interior_3d = (inside_radius[None, :, :] & in_draft).astype(jnp.float32)
+            cage_side_net_3d = (side_annulus[None, :, :] & in_draft).astype(jnp.float32)
+            cage_bottom_net_3d = (
+                inside_radius[None, :, :] & bottom_layer & cage.include_bottom
+            ).astype(jnp.float32)
+            cage_net_3d = jnp.maximum(cage_side_net_3d, cage_bottom_net_3d)
+
+            interior_2d = jnp.maximum(interior_2d, cage_interior_2d)
+            net_2d = jnp.maximum(net_2d, cage_net_2d)
+            interior_3d = jnp.maximum(interior_3d, cage_interior_3d)
+            side_net_3d = jnp.maximum(side_net_3d, cage_side_net_3d)
+            bottom_net_3d = jnp.maximum(bottom_net_3d, cage_bottom_net_3d)
+
+            cage_id_2d = jnp.where(cage_interior_2d > 0.0, cage.cage_id, cage_id_2d)
+            cage_id_3d = jnp.where(cage_interior_3d > 0.0, cage.cage_id, cage_id_3d)
+
+        net_3d = jnp.maximum(side_net_3d, bottom_net_3d)
+        u_net_mask = _cell_mask_to_u_faces(net_3d)
+        v_net_mask = _cell_mask_to_v_faces(net_3d)
+
+        return FishFarmMasks(
+            interior_2d=interior_2d,
+            net_2d=net_2d,
+            cage_id_2d=cage_id_2d,
+            interior_3d=interior_3d,
+            side_net_3d=side_net_3d,
+            bottom_net_3d=bottom_net_3d,
+            net_3d=net_3d,
+            cage_id_3d=cage_id_3d,
+            u_net_mask=u_net_mask,
+            v_net_mask=v_net_mask,
+        )
 
 
-def compute_mooring_force(cage_positions, anchor_pos, anchor_node_ids,
-                          rest_lengths, stiffness, n_circ):
-    """Linear spring mooring forces on waterline nodes."""
-    n_nodes = cage_positions.shape[0]
-    waterline_nodes = cage_positions[:n_circ]
-
-    connected = waterline_nodes[anchor_node_ids]
-    disp = connected - anchor_pos
-    dist = jnp.linalg.norm(disp, axis=-1, keepdims=True)
-    direction = disp / jnp.maximum(dist, 1e-6)
-
-    extension = jnp.maximum(dist - rest_lengths[:, None], 0.0)
-    force_on_node = -stiffness * extension * direction
-
-    forces = jnp.zeros((n_nodes, 3))
-    forces = forces.at[anchor_node_ids].add(force_on_node)
-    return forces
+def _cell_mask_to_u_faces(mask: chex.Array) -> chex.Array:
+    """Map a cell-centred mask to x-face locations used by u."""
+    left = jnp.pad(mask, ((0, 0), (0, 0), (1, 0)))
+    right = jnp.pad(mask, ((0, 0), (0, 0), (0, 1)))
+    return jnp.maximum(left, right)
 
 
-# ---------------------------------------------------------------------------
-# Time integration
-# ---------------------------------------------------------------------------
+def _cell_mask_to_v_faces(mask: chex.Array) -> chex.Array:
+    """Map a cell-centred mask to y-face locations used by v."""
+    lower = jnp.pad(mask, ((0, 0), (1, 0), (0, 0)))
+    upper = jnp.pad(mask, ((0, 0), (0, 1), (0, 0)))
+    return jnp.maximum(lower, upper)
 
-def cage_step(positions, velocities, flow_velocity, cage_params,
-              anchor_pos, anchor_node_ids, rest_lengths, dt):
-    """Advance cage one timestep (forward Euler). Returns (new_pos, new_vel)."""
-    drag = compute_drag_force(positions, velocities, flow_velocity, cage_params)
-    mooring = compute_mooring_force(
-        positions, anchor_pos, anchor_node_ids,
-        rest_lengths, cage_params['stiffness'], cage_params['n_circ']
+
+def create_default_single_cage_layout(params: SimParams3D) -> FishFarmLayout:
+    """Reference 12 m diameter, 6 m deep full-scale cage layout."""
+    domain_x = params.nx * params.dx
+    domain_y = params.ny * params.dy
+    return FishFarmLayout.single_cage(
+        center_x=(2.0 / 3.0) * domain_x,
+        center_y=0.5 * domain_y,
+        radius=6.0,
+        draft=6.0,
+        net_thickness=max(params.dx, params.dy),
     )
-    damping_force = -cage_params['damping'] * velocities
-
-    # Buoyancy restoring: keep nodes near their target z-level
-    n_circ = cage_params['n_circ']
-    n_depth = cage_params['n_depth']
-    z_targets = jnp.repeat(
-        jnp.linspace(0, -cage_params['draft'], n_depth), n_circ
-    )
-    z_restore = -50.0 * (positions[:, 2] - z_targets)
-    buoyancy = jnp.zeros_like(positions).at[:, 2].set(z_restore)
-
-    total_force = drag + mooring + damping_force + buoyancy
-    accel = total_force / cage_params['mass_per_node']
-
-    new_vel = velocities + dt * accel
-    # Stability clamp
-    speed = jnp.linalg.norm(new_vel, axis=-1, keepdims=True)
-    new_vel = jnp.where(speed > 2.0, new_vel * 2.0 / speed, new_vel)
-
-    new_pos = positions + dt * new_vel
-    return new_pos, new_vel
-
-
-# ---------------------------------------------------------------------------
-# Metrics
-# ---------------------------------------------------------------------------
-
-def compute_metrics(positions, initial_positions, anchor_pos, anchor_node_ids,
-                    rest_lengths, n_circ, stiffness):
-    """Displacement and mooring tension metrics."""
-    disp = positions - initial_positions
-    max_disp = jnp.max(jnp.linalg.norm(disp, axis=-1))
-    rms_disp = jnp.sqrt(jnp.mean(jnp.sum(disp**2, axis=-1)))
-
-    waterline = positions[:n_circ]
-    connected = waterline[anchor_node_ids]
-    dist = jnp.linalg.norm(connected - anchor_pos, axis=-1)
-    extensions = jnp.maximum(dist - rest_lengths, 0.0)
-    max_tension = jnp.max(extensions * stiffness)
-
-    return max_disp, rms_disp, max_tension
