@@ -6,6 +6,7 @@ import numpy as np
 
 from breakwater_config import BreakwaterConfig
 from breakwater_setup import create_initial_state, create_params, init_soliton_3d
+from fish_farm_diagnostics import FishCageDiagnostics
 from fish_farm_dynamics import CageDynamicsConfig, create_single_cage_dynamics
 from solver_3d import Solver3D
 
@@ -20,19 +21,27 @@ class ForwardSimulation3D:
         farm_layout=None,
         move_cage=True,
         cage_dynamics_config=None,
+        initial_wave=True,
     ):
         self.params = params or create_params()
         self.solver = solver or Solver3D(self.params)
         self.farm_layout = farm_layout
         self.move_cage = move_cage
         self.cage_dynamics_config = cage_dynamics_config
+        self.initial_wave = initial_wave
 
     def run(self, steps=8000, save_interval=200):
+        if steps <= 0:
+            raise ValueError("steps must be positive.")
+        if save_interval <= 0:
+            raise ValueError("save_interval must be positive.")
+
         state = create_initial_state(self.params)
-        state = init_soliton_3d(state, self.params)
         farm_masks = None
         cage_model = None
         cage_state = None
+        cage_diagnostics = None
+        initial_cage_diagnostics = None
         if self.farm_layout is not None:
             farm_masks = self.farm_layout.build_masks(self.params, h=state.h)
             if self.move_cage:
@@ -42,6 +51,38 @@ class ForwardSimulation3D:
                     state.h,
                     config=self.cage_dynamics_config,
                 )
+                if cage_model.config.equilibrium_steps:
+                    print("Equilibrating cage in calm water...")
+                    (
+                        cage_state,
+                        equilibrium_steps,
+                        equilibrium_speed,
+                        equilibrium_acceleration,
+                    ) = cage_model.equilibrate(cage_state, state)
+                    settling_steps = int(equilibrium_steps)
+                    settling_speed = float(equilibrium_speed)
+                    settling_acceleration = float(equilibrium_acceleration)
+                    print(
+                        f"  Settling steps={settling_steps} | "
+                        f"max speed={settling_speed:.3e} m/s | "
+                        "max residual acceleration="
+                        f"{settling_acceleration:.3e} m/s^2"
+                    )
+                    if settling_steps == cage_model.config.equilibrium_steps:
+                        print("  WARNING: cage equilibration reached its step limit.")
+                    cage_model = cage_model.with_initial_state(cage_state)
+                    cage_state = cage_model.initial_state()
+                cage_diagnostics = FishCageDiagnostics(cage_model)
+                initial_cage_diagnostics = cage_diagnostics.evaluate(cage_state)
+                print(
+                    "  Calm-water cage baseline: "
+                    f"volume={float(initial_cage_diagnostics.cage_volume):.2f} m^3, "
+                    "max mooring tension="
+                    f"{float(jnp.max(initial_cage_diagnostics.mooring_tensions)):.2f} N"
+                )
+
+        if self.initial_wave:
+            state = init_soliton_3d(state, self.params)
 
         print(f"Running 3D simulation: {BreakwaterConfig.NX}x{BreakwaterConfig.NY}x{BreakwaterConfig.NZ} grid, {steps} steps")
         print(f"  dt={BreakwaterConfig.DT}, dx={BreakwaterConfig.DX}, H0={BreakwaterConfig.H0}")
@@ -66,27 +107,34 @@ class ForwardSimulation3D:
                     # then a one-way structural update from the new flow field.
                     water = solver.step(water)
                     cage = cage_model.step(cage, water)
-                    return (water, cage), None
+                    diagnostics = cage_diagnostics.evaluate(cage)
+                    return (water, cage), diagnostics
 
-                (water_state, structure_state), _ = jax.lax.scan(
+                (water_state, structure_state), diagnostics = jax.lax.scan(
                     body,
                     (water_state, structure_state),
                     None,
                     length=n_steps,
                 )
-                return water_state, structure_state
+                return water_state, structure_state, diagnostics
 
-        n_chunks = steps // save_interval
-        for chunk in range(n_chunks):
+        chunk_sizes = [save_interval] * (steps // save_interval)
+        if steps % save_interval:
+            chunk_sizes.append(steps % save_interval)
+
+        completed_steps = 0
+        for chunk, chunk_size in enumerate(chunk_sizes):
             if cage_model is None:
-                state = multi_step_water(state, save_interval)
+                state = multi_step_water(state, chunk_size)
             else:
-                state, cage_state = multi_step_coupled(
+                state, cage_state, diagnostic_history = multi_step_coupled(
                     state,
                     cage_state,
-                    save_interval,
+                    chunk_size,
                 )
-            step = (chunk + 1) * save_interval
+            previous_step = completed_steps
+            completed_steps += chunk_size
+            step = completed_steps
             snapshot = {
                 "eta": np.array(state.eta),
                 "u_all": np.array(state.u),
@@ -113,11 +161,37 @@ class ForwardSimulation3D:
                     "cage_mooring_node_ids": topology.mooring_node_ids,
                     "cage_anchors": topology.anchors,
                 })
+                diagnostic_times = (
+                    np.arange(previous_step + 1, step + 1)
+                    * self.params.dt
+                )
+                mooring_tensions = np.asarray(
+                    diagnostic_history.mooring_tensions
+                )
+                cage_volume = np.asarray(diagnostic_history.cage_volume)
+                if chunk == 0:
+                    diagnostic_times = np.concatenate([
+                        np.array([0.0]),
+                        diagnostic_times,
+                    ])
+                    mooring_tensions = np.concatenate([
+                        np.asarray(initial_cage_diagnostics.mooring_tensions)[None, :],
+                        mooring_tensions,
+                    ])
+                    cage_volume = np.concatenate([
+                        np.asarray(initial_cage_diagnostics.cage_volume)[None],
+                        cage_volume,
+                    ])
+                snapshot.update({
+                    "cage_diagnostic_times": diagnostic_times,
+                    "cage_mooring_tensions": mooring_tensions,
+                    "cage_volume": cage_volume,
+                })
             snapshots.append(snapshot)
             max_eta = float(jnp.max(jnp.abs(state.eta)))
             max_u = float(jnp.max(jnp.abs(state.u)))
             print(
-                f"  Step {(chunk + 1) * save_interval:5d} | "
+                f"  Step {step:5d} | "
                 f"max|eta|={max_eta:.4f} | max|u|={max_u:.4f}"
             )
 
@@ -135,11 +209,13 @@ def run_simulation(
     farm_layout=None,
     move_cage=True,
     cage_dynamics_config: CageDynamicsConfig | None = None,
+    initial_wave=True,
 ):
     return ForwardSimulation3D(
         farm_layout=farm_layout,
         move_cage=move_cage,
         cage_dynamics_config=cage_dynamics_config,
+        initial_wave=initial_wave,
     ).run(
         steps=steps,
         save_interval=save_interval,

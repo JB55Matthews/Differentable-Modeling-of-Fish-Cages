@@ -7,7 +7,7 @@ Lagrangian cage mesh. Cage forces are not yet returned to the water solver.
 The reduced model follows the lumped-mass/net-panel approach used by Huang,
 Tang, and Liu (2006) and the normal/tangential screen-force decomposition used
 by Kristiansen and Faltinsen (2012). It represents a floating collar, flexible
-net panels, a weighted sinker ring, a conical net bottom, and seabed moorings.
+net panels, a weighted sinker ring, a flat net bottom, and seabed moorings.
 """
 
 from dataclasses import dataclass
@@ -30,7 +30,6 @@ class CageDynamicsConfig:
 
     n_around: int = 24
     n_cylindrical_rings: int = 4
-    cylindrical_fraction: float = 0.7
     n_moorings: int = 4
     anchor_radius_factor: float = 2.0
     mooring_rest_fraction: float = 0.97
@@ -42,23 +41,33 @@ class CageDynamicsConfig:
     collar_node_mass: float = 40.0
     net_axial_rigidity: float = 2500.0
     collar_axial_rigidity: float = 20000.0
+    sinker_ring_axial_rigidity: float = 20000.0
     mooring_axial_rigidity: float = 15000.0
     sinker_submerged_weight: float = 1500.0
     collar_tube_diameter: float = 0.25
     structural_damping: float = 20.0
     structural_substeps: int = 4
+    equilibrium_steps: int = 10000
+    equilibrium_velocity_tolerance: float = 1e-5
+    equilibrium_acceleration_tolerance: float = 1e-5
 
     def __post_init__(self):
         if self.n_around < 8:
             raise ValueError("n_around must be at least 8.")
         if self.n_cylindrical_rings < 2:
             raise ValueError("n_cylindrical_rings must be at least 2.")
-        if not 0.0 < self.cylindrical_fraction < 1.0:
-            raise ValueError("cylindrical_fraction must lie between 0 and 1.")
         if self.n_moorings < 2 or self.n_moorings > self.n_around:
             raise ValueError("n_moorings must be between 2 and n_around.")
+        if self.sinker_submerged_weight < 0.0:
+            raise ValueError("sinker_submerged_weight cannot be negative.")
         if self.structural_substeps < 1:
             raise ValueError("structural_substeps must be positive.")
+        if self.equilibrium_steps < 0:
+            raise ValueError("equilibrium_steps cannot be negative.")
+        if self.equilibrium_velocity_tolerance <= 0.0:
+            raise ValueError("equilibrium_velocity_tolerance must be positive.")
+        if self.equilibrium_acceleration_tolerance <= 0.0:
+            raise ValueError("equilibrium_acceleration_tolerance must be positive.")
 
 
 @struct.dataclass
@@ -96,6 +105,7 @@ class FishCageDynamics:
         edge_tension_only: chex.Array,
         node_masses: chex.Array,
         mooring_rest_lengths: chex.Array,
+        reference_radius: float | None = None,
     ):
         self.params = params
         self.config = config
@@ -113,6 +123,13 @@ class FishCageDynamics:
         self.edge_tension_only = jnp.asarray(edge_tension_only)
         self.node_masses = jnp.asarray(node_masses)
         self.mooring_rest_lengths = jnp.asarray(mooring_rest_lengths)
+        if reference_radius is None:
+            top = self.initial_positions[self.top_node_ids]
+            centre = jnp.mean(top[:, :2], axis=0)
+            reference_radius = jnp.mean(
+                jnp.linalg.norm(top[:, :2] - centre, axis=1)
+            )
+        self.reference_radius = reference_radius
 
     def initial_state(self) -> CageDynamicsState:
         """Return the undeformed cage at rest."""
@@ -120,6 +137,59 @@ class FishCageDynamics:
             positions=self.initial_positions,
             velocities=jnp.zeros_like(self.initial_positions),
         )
+
+    def with_initial_state(self, state: CageDynamicsState):
+        """Return the same physical model referenced to an equilibrated state."""
+        return FishCageDynamics(
+            params=self.params,
+            config=self.config,
+            topology=self.topology,
+            initial_positions=state.positions,
+            edge_rest_lengths=self.edge_rest_lengths,
+            edge_axial_rigidity=self.edge_axial_rigidity,
+            edge_tension_only=self.edge_tension_only,
+            node_masses=self.node_masses,
+            mooring_rest_lengths=self.mooring_rest_lengths,
+            reference_radius=self.reference_radius,
+        )
+
+    @partial(jax.jit, static_argnums=0)
+    def equilibrate(
+        self,
+        cage: CageDynamicsState,
+        calm_water: SimState3D,
+    ) -> tuple[CageDynamicsState, chex.Array, chex.Array, chex.Array]:
+        """Relax until node speed and residual acceleration are both small."""
+        def residuals(state):
+            force = self._total_force(state, calm_water)
+            acceleration = force / self.node_masses[:, None]
+            max_speed = jnp.max(jnp.linalg.norm(state.velocities, axis=1))
+            max_acceleration = jnp.max(jnp.linalg.norm(acceleration, axis=1))
+            return max_speed, max_acceleration
+
+        max_speed, max_acceleration = residuals(cage)
+
+        def condition(carry):
+            step, _, speed, acceleration = carry
+            unsettled = jnp.logical_or(
+                speed > self.config.equilibrium_velocity_tolerance,
+                acceleration > self.config.equilibrium_acceleration_tolerance,
+            )
+            return jnp.logical_and(step < self.config.equilibrium_steps, unsettled)
+
+        def body(carry):
+            step, state, _, _ = carry
+            state = self.step(state, calm_water)
+            speed, acceleration = residuals(state)
+            return step + 1, state, speed, acceleration
+
+        step, cage, max_speed, max_acceleration = jax.lax.while_loop(
+            condition,
+            body,
+            (jnp.array(0), cage, max_speed, max_acceleration),
+        )
+        cage = cage.replace(velocities=jnp.zeros_like(cage.velocities))
+        return cage, step, max_speed, max_acceleration
 
     @partial(jax.jit, static_argnums=0)
     def step(
@@ -255,17 +325,23 @@ class FishCageDynamics:
 
     def _mooring_force(self, positions: chex.Array) -> chex.Array:
         """Extension-only axial force from cage attachment nodes to anchors."""
+        magnitude = self.mooring_tensions(positions)
         attachment = positions[self.mooring_node_ids]
         delta = self.anchors - attachment
         length = jnp.linalg.norm(delta, axis=1)
+        mooring_force = magnitude[:, None] * delta / jnp.maximum(length[:, None], 1e-8)
+        return jnp.zeros_like(positions).at[self.mooring_node_ids].add(mooring_force)
+
+    def mooring_tensions(self, positions: chex.Array) -> chex.Array:
+        """Return the extension-only tension magnitude of every mooring line."""
+        attachment = positions[self.mooring_node_ids]
+        length = jnp.linalg.norm(self.anchors - attachment, axis=1)
         strain = jnp.maximum(
             (length - self.mooring_rest_lengths)
             / jnp.maximum(self.mooring_rest_lengths, 1e-8),
             0.0,
         )
-        magnitude = self.config.mooring_axial_rigidity * strain
-        mooring_force = magnitude[:, None] * delta / jnp.maximum(length[:, None], 1e-8)
-        return jnp.zeros_like(positions).at[self.mooring_node_ids].add(mooring_force)
+        return self.config.mooring_axial_rigidity * strain
 
     def _sample_surface(self, water: SimState3D, xy: chex.Array) -> chex.Array:
         x_index, y_index = self._horizontal_indices(xy)
@@ -310,9 +386,7 @@ class FishCageDynamics:
         return x_index, y_index
 
     def _initial_radius(self):
-        top = self.initial_positions[self.top_node_ids]
-        centre = jnp.mean(top[:, :2], axis=0)
-        return jnp.mean(jnp.linalg.norm(top[:, :2] - centre, axis=1))
+        return self.reference_radius
 
 
 def create_single_cage_dynamics(
@@ -351,9 +425,13 @@ def create_single_cage_dynamics(
     edge_axial_rigidity = np.where(
         edge_kind == 1,
         config.collar_axial_rigidity,
-        config.net_axial_rigidity,
+        np.where(
+            edge_kind == 2,
+            config.sinker_ring_axial_rigidity,
+            config.net_axial_rigidity,
+        ),
     )
-    edge_tension_only = edge_kind != 1
+    edge_tension_only = edge_kind == 0
 
     masses = np.full(positions.shape[0], config.node_mass, dtype=np.float32)
     masses[top_node_ids] = config.collar_node_mass
@@ -385,10 +463,9 @@ def create_single_cage_dynamics(
 
 def _build_net_nodes(cage, config):
     theta = np.linspace(0.0, 2.0 * np.pi, config.n_around, endpoint=False)
-    cylindrical_depth = config.cylindrical_fraction * cage.draft
     ring_depths = np.linspace(
         cage.top_depth,
-        cage.top_depth + cylindrical_depth,
+        cage.bottom_depth,
         config.n_cylindrical_rings,
     )
 
@@ -406,8 +483,8 @@ def _build_net_nodes(cage, config):
         ring_node_ids.append(np.arange(start, start + config.n_around))
         rings.append(ring)
 
-    apex = np.array([[cage.center_x, cage.center_y, -cage.bottom_depth]])
-    positions = np.vstack([*rings, apex]).astype(np.float32)
+    bottom_centre = np.array([[cage.center_x, cage.center_y, -cage.bottom_depth]])
+    positions = np.vstack([*rings, bottom_centre]).astype(np.float32)
     return positions, np.asarray(ring_node_ids, dtype=np.int32)
 
 
@@ -419,11 +496,11 @@ def _build_triangles(config, ring_node_ids):
             triangles.append([upper[index], lower[index], lower[next_index]])
             triangles.append([upper[index], lower[next_index], upper[next_index]])
 
-    apex = config.n_cylindrical_rings * config.n_around
+    bottom_centre = config.n_cylindrical_rings * config.n_around
     lower = ring_node_ids[-1]
     for index in range(config.n_around):
         next_index = (index + 1) % config.n_around
-        triangles.append([lower[index], apex, lower[next_index]])
+        triangles.append([lower[index], bottom_centre, lower[next_index]])
     return np.asarray(triangles, dtype=np.int32)
 
 
@@ -431,9 +508,23 @@ def _build_edges(config, ring_node_ids):
     edges = []
     kinds = []
     for ring_index, ring in enumerate(ring_node_ids):
+        if ring_index == 0:
+            ring_kind = 1
+        elif ring_index == len(ring_node_ids) - 1:
+            ring_kind = 2
+        else:
+            ring_kind = 0
+
         for index in range(config.n_around):
             edges.append([ring[index], ring[(index + 1) % config.n_around]])
-            kinds.append(1 if ring_index == 0 else 0)
+            kinds.append(ring_kind)
+
+        # Second-neighbour chords approximate the curvature stiffness of the
+        # collar and tube-sinker without adding those constraints to the net.
+        if ring_kind != 0:
+            for index in range(config.n_around):
+                edges.append([ring[index], ring[(index + 2) % config.n_around]])
+                kinds.append(ring_kind)
 
     for upper, lower in zip(ring_node_ids[:-1], ring_node_ids[1:]):
         for index in range(config.n_around):
@@ -442,9 +533,9 @@ def _build_edges(config, ring_node_ids):
             edges.append([upper[index], lower[next_index]])
             kinds.extend([0, 0])
 
-    apex = config.n_cylindrical_rings * config.n_around
+    bottom_centre = config.n_cylindrical_rings * config.n_around
     for node_id in ring_node_ids[-1]:
-        edges.append([node_id, apex])
+        edges.append([node_id, bottom_centre])
         kinds.append(0)
     return np.asarray(edges, dtype=np.int32), np.asarray(kinds, dtype=np.int32)
 

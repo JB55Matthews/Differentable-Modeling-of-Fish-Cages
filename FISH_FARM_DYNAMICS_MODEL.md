@@ -15,10 +15,15 @@ the simulated flow before adding two-way porous resistance.
 ## Geometry
 
 The structural mesh has a floating circular collar, a cylindrical net section,
-a conical bottom, a weighted sinker ring, and independent mooring lines running
-to seabed anchors. The net itself is not attached to the seabed. This geometry
-matches the cylindrical cage with a conical bottom and sinker-tube arrangement
-studied by Endresen and Klebert (2020).
+a flat flexible net bottom, a weighted sinker ring, and independent mooring
+lines running to seabed anchors. The net itself is not attached to the seabed.
+The bottom is triangulated from the sinker ring to a centre net node. It is not
+a rigid plate: it can deform under water loading, while extension of its radial
+net elements provides restoring tension when the centre leaves the bottom
+plane. The tube-sinker is represented by bidirectional ring elements plus
+second-neighbour braces, a reduced approximation of the axial and curvature
+stiffness used in beam models of real sinker tubes. This prevents the weighted
+ring from behaving like slack netting and permanently losing circumference.
 
 The older `FishFarmMasks` arrays are still retained. They are Eulerian grid
 regions for later porous forcing and diagnostics, not the structural cage.
@@ -80,6 +85,16 @@ position is stabilized by linear hydrostatic restoring about the local free
 surface. A semi-implicit Euler method with structural substeps advances the
 node positions and velocities.
 
+Before the wave is initialized, the cage is dynamically relaxed in calm water
+under its sinker weight, buoyancy, net forces, and mooring preload. Relaxation
+continues until both the maximum node speed and residual acceleration satisfy
+their configured tolerances, or `equilibrium_steps` is reached as a safety
+limit. The relaxed state is used as simulation time zero, the dashed reference
+geometry, and the initial-volume baseline. This is necessary because the
+construction geometry with zero nodal velocity is not generally a static force
+equilibrium. Set `CageDynamicsConfig(equilibrium_steps=0)` only when the
+unrelaxed construction state is intentionally required for an experiment.
+
 ## Current limitations
 
 - Coupling is one-way, so the moving cage does not yet create a wake.
@@ -116,8 +131,23 @@ visualize_3d_results(snapshots, params)
 ```
 
 This produces the solver cross-sections with the structural cage overlaid and a
-separate `fish_cage_motion.png` showing the cage mesh through time. Pass
-`move_cage=False` to retain only the static grid masks.
+separate `fish_cage_motion.png` showing the cage mesh through time. It also
+produces `fish_cage_diagnostics.png`, containing every mooring line's tension
+and the enclosed cage volume at every hydrodynamic timestep. These diagnostic
+histories are independent of `save_interval`; that setting still controls only
+the full solver snapshots. Mooring labels `M1`, `M2`, and so on match the labels
+shown beside the anchors in the 3D cage plot. Pass `move_cage=False` to retain
+only the static grid masks.
+
+For mooring line $i$, the recorded tension is
+
+$$
+T_i(t) = EA_m\max\left(\frac{L_i(t)-L_{0,i}}{L_{0,i}},0\right).
+$$
+
+The cage volume is calculated from the closed triangulated net surface at its
+current position. The open collar is closed by a temporary triangle fan for the
+volume calculation only; this cap does not add structural elements or forces.
 
 ## Primary references
 
@@ -139,3 +169,7 @@ separate `fish_cage_motion.png` showing the cage mesh through time. Pass
   deformation of aquaculture cages---Full-scale towing tests in the field*.
   Aquacultural Engineering, 81, 46-56.
   <https://doi.org/10.1016/j.aquaeng.2018.02.001>
+- Huang, C.-C., Tang, H.-J., and Liu, J.-Y. (2007). *Modeling volume
+  deformation in gravity-type cages with distributed bottom weights or a rigid
+  tube-sinker*. Aquacultural Engineering, 37(2), 144-157.
+  <https://doi.org/10.1016/j.aquaeng.2007.04.003>

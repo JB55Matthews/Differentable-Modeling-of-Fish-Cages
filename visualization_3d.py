@@ -5,6 +5,7 @@ import numpy as np
 
 from breakwater_config import BreakwaterConfig
 from breakwater_setup import build_bathymetry
+from fish_farm_diagnostics_visualization import plot_cage_diagnostics
 from fish_farm_dynamics_visualization import FishCageDynamicsVisualizer
 
 
@@ -142,7 +143,7 @@ class BreakwaterVisualizer3D:
                 )
             ax.fill_between(x, -h_slice, -BreakwaterConfig.H0 - 1, color="sienna", alpha=0.7)
             ax.plot(x, eta_slice, "k-", lw=1)
-            ax.set_title(f"t = {snap['step'] * BreakwaterConfig.DT:.1f} s", fontsize=9)
+            ax.set_title(f"t = {snap['time']:.1f} s", fontsize=9)
             ax.set_ylim(-BreakwaterConfig.H0 - 0.5, 2)
 
         for idx in range(n_frames, rows * 4):
@@ -155,6 +156,8 @@ class BreakwaterVisualizer3D:
 
         if "cage_positions" in snapshots[-1]:
             cage_visualizer.plot_motion(snapshots)
+        if "cage_diagnostic_times" in snapshots[-1]:
+            plot_cage_diagnostics(snapshots)
 
 
 def plot_optimization_results(history, base_state):

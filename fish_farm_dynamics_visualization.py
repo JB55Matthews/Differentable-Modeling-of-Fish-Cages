@@ -31,7 +31,7 @@ class FishCageDynamicsVisualizer:
         save_path="fish_cage_structure.png",
         show=True,
     ):
-        """Show net bag, conical bottom, collar, sinker, moorings, and anchors."""
+        """Show net bag, flat bottom, collar, sinker, moorings, and anchors."""
         if state is None:
             state = model.initial_state()
         fig = plt.figure(figsize=(12, 6), constrained_layout=True)
@@ -43,7 +43,7 @@ class FishCageDynamicsVisualizer:
 
         self._draw_xz(ax_xz, model, np.asarray(state.positions), initial=None)
         self._draw_xz_seabed(ax_xz, model, h)
-        ax_xz.set_title("Side view: cylindrical wall and conical bottom")
+        ax_xz.set_title("Side view: cylindrical wall and flat net bottom")
         ax_xz.set_xlabel("x (m)")
         ax_xz.set_ylabel("z (m)")
         ax_xz.set_aspect("equal", adjustable="datalim")
@@ -85,7 +85,7 @@ class FishCageDynamicsVisualizer:
             self._draw_snapshot_3d(ax, snapshot, initial)
             ax.set_title(f"t = {snapshot['time']:.2f} s")
 
-        fig.suptitle("Flow-driven cage deformation")
+        fig.suptitle("Cage deformation through time")
         self._add_component_legend(fig, include_initial=True)
         if save_path:
             fig.savefig(save_path, dpi=150)
@@ -167,9 +167,17 @@ class FishCageDynamicsVisualizer:
             ax.plot(*positions[closed].T, color=color, linewidth=width)
 
     def _draw_moorings(self, ax, positions, node_ids, anchors):
-        for node_id, anchor in zip(node_ids, anchors):
+        for line_index, (node_id, anchor) in enumerate(zip(node_ids, anchors)):
             line = np.vstack([positions[node_id], anchor])
             ax.plot(*line.T, color=MOORING_COLOR, linewidth=1.5)
+            ax.text(
+                anchor[0],
+                anchor[1],
+                anchor[2],
+                f" M{line_index + 1}",
+                color=MOORING_COLOR,
+                fontsize=8,
+            )
         ax.scatter(
             anchors[:, 0],
             anchors[:, 1],
@@ -189,6 +197,17 @@ class FishCageDynamicsVisualizer:
                 linewidth=0.8,
                 linestyle="--",
                 alpha=0.7,
+            )
+
+        bottom_centre = initial.shape[0] - 1
+        for node_id in ring_ids[-1]:
+            spoke = initial[[node_id, bottom_centre]]
+            ax.plot(
+                *spoke.T,
+                color=INITIAL_COLOR,
+                linewidth=0.6,
+                linestyle="--",
+                alpha=0.45,
             )
 
     def _draw_seabed(self, ax, model, h):
@@ -284,9 +303,9 @@ class FishCageDynamicsVisualizer:
     def _draw_projected_bag(self, ax, positions, ring_ids, style, color, width):
         left = np.array([ring[np.argmin(positions[ring, 0])] for ring in ring_ids])
         right = np.array([ring[np.argmax(positions[ring, 0])] for ring in ring_ids])
-        apex = positions.shape[0] - 1
-        left = np.append(left, apex)
-        right = np.append(right, apex)
+        bottom_centre = positions.shape[0] - 1
+        left = np.append(left, bottom_centre)
+        right = np.append(right, bottom_centre)
         ax.plot(positions[left, 0], positions[left, 2], style, color=color, linewidth=width)
         ax.plot(positions[right, 0], positions[right, 2], style, color=color, linewidth=width)
 
