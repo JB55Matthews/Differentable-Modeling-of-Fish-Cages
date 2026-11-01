@@ -8,6 +8,7 @@ from breakwater_config import BreakwaterConfig
 from breakwater_setup import create_initial_state, create_params, init_soliton_3d
 from fish_farm_diagnostics import FishCageDiagnostics
 from fish_farm_dynamics import CageDynamicsConfig, create_single_cage_dynamics
+from run_data_archive import save_forward_simulation_archive
 from solver_3d import Solver3D
 
 
@@ -30,7 +31,7 @@ class ForwardSimulation3D:
         self.cage_dynamics_config = cage_dynamics_config
         self.initial_wave = initial_wave
 
-    def run(self, steps=8000, save_interval=200):
+    def run(self, steps=8000, save_interval=200, archive_path=None):
         if steps <= 0:
             raise ValueError("steps must be positive.")
         if save_interval <= 0:
@@ -83,6 +84,7 @@ class ForwardSimulation3D:
 
         if self.initial_wave:
             state = init_soliton_3d(state, self.params)
+        initial_state = state
 
         print(f"Running 3D simulation: {BreakwaterConfig.NX}x{BreakwaterConfig.NY}x{BreakwaterConfig.NZ} grid, {steps} steps")
         print(f"  dt={BreakwaterConfig.DT}, dx={BreakwaterConfig.DX}, H0={BreakwaterConfig.H0}")
@@ -108,30 +110,45 @@ class ForwardSimulation3D:
                     water = solver.step(water)
                     cage = cage_model.step(cage, water)
                     diagnostics = cage_diagnostics.evaluate(cage)
-                    return (water, cage), diagnostics
+                    return (
+                        (water, cage),
+                        (diagnostics, cage.positions, cage.velocities),
+                    )
 
-                (water_state, structure_state), diagnostics = jax.lax.scan(
+                (
+                    (water_state, structure_state),
+                    (diagnostics, position_history, velocity_history),
+                ) = jax.lax.scan(
                     body,
                     (water_state, structure_state),
                     None,
                     length=n_steps,
                 )
-                return water_state, structure_state, diagnostics
+                return (
+                    water_state,
+                    structure_state,
+                    diagnostics,
+                    position_history,
+                    velocity_history,
+                )
 
         chunk_sizes = [save_interval] * (steps // save_interval)
         if steps % save_interval:
             chunk_sizes.append(steps % save_interval)
 
         completed_steps = 0
+        diverged = False
         for chunk, chunk_size in enumerate(chunk_sizes):
             if cage_model is None:
                 state = multi_step_water(state, chunk_size)
             else:
-                state, cage_state, diagnostic_history = multi_step_coupled(
+                (
                     state,
                     cage_state,
-                    chunk_size,
-                )
+                    diagnostic_history,
+                    cage_position_history,
+                    cage_velocity_history,
+                ) = multi_step_coupled(state, cage_state, chunk_size)
             previous_step = completed_steps
             completed_steps += chunk_size
             step = completed_steps
@@ -169,6 +186,8 @@ class ForwardSimulation3D:
                     diagnostic_history.mooring_tensions
                 )
                 cage_volume = np.asarray(diagnostic_history.cage_volume)
+                cage_position_history = np.asarray(cage_position_history)
+                cage_velocity_history = np.asarray(cage_velocity_history)
                 if chunk == 0:
                     diagnostic_times = np.concatenate([
                         np.array([0.0]),
@@ -182,10 +201,21 @@ class ForwardSimulation3D:
                         np.asarray(initial_cage_diagnostics.cage_volume)[None],
                         cage_volume,
                     ])
+                    cage_position_history = np.concatenate([
+                        np.asarray(cage_model.initial_positions)[None, :, :],
+                        cage_position_history,
+                    ])
+                    cage_velocity_history = np.concatenate([
+                        np.zeros_like(cage_model.initial_positions)[None, :, :],
+                        cage_velocity_history,
+                    ])
                 snapshot.update({
                     "cage_diagnostic_times": diagnostic_times,
                     "cage_mooring_tensions": mooring_tensions,
                     "cage_volume": cage_volume,
+                    "cage_state_times": diagnostic_times,
+                    "cage_position_history": cage_position_history,
+                    "cage_velocity_history": cage_velocity_history,
                 })
             snapshots.append(snapshot)
             max_eta = float(jnp.max(jnp.abs(state.eta)))
@@ -198,7 +228,38 @@ class ForwardSimulation3D:
             if max_eta > 50.0 or jnp.isnan(max_eta):
                 print("  DIVERGED - stopping.")
                 snapshots.pop()
+                diverged = True
                 break
+
+        if archive_path is not None:
+            completed_saved_steps = snapshots[-1]["step"] if snapshots else 0
+            saved_path = save_forward_simulation_archive(
+                archive_path,
+                snapshots=snapshots,
+                params=self.params,
+                initial_state=initial_state,
+                run_config={
+                    "requested_steps": steps,
+                    "completed_saved_steps": completed_saved_steps,
+                    "save_interval": save_interval,
+                    "initial_wave": self.initial_wave,
+                    "wave_amplitude": (
+                        BreakwaterConfig.WAVE_AMPLITUDE
+                        if self.initial_wave
+                        else 0.0
+                    ),
+                    "wave_x0": BreakwaterConfig.WAVE_X0,
+                    "move_cage": self.move_cage,
+                    "diverged": diverged,
+                },
+                farm_layout=self.farm_layout,
+                cage_dynamics_config=(
+                    cage_model.config
+                    if cage_model is not None
+                    else self.cage_dynamics_config
+                ),
+            )
+            print(f"  Saved run data: {saved_path}")
 
         return snapshots, self.params
 
@@ -210,6 +271,7 @@ def run_simulation(
     move_cage=True,
     cage_dynamics_config: CageDynamicsConfig | None = None,
     initial_wave=True,
+    archive_path=None,
 ):
     return ForwardSimulation3D(
         farm_layout=farm_layout,
@@ -219,4 +281,5 @@ def run_simulation(
     ).run(
         steps=steps,
         save_interval=save_interval,
+        archive_path=archive_path,
     )

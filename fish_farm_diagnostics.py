@@ -31,10 +31,11 @@ class FishCageDiagnostics:
         """Evaluate both requested diagnostics for one cage state."""
         return CageStepDiagnostics(
             mooring_tensions=self.model.mooring_tensions(cage.positions),
-            cage_volume=self._enclosed_volume(cage.positions),
+            cage_volume=self.enclosed_volume(cage.positions),
         )
 
-    def _enclosed_volume(self, positions: chex.Array) -> chex.Array:
+    @partial(jax.jit, static_argnums=0)
+    def enclosed_volume(self, positions: chex.Array) -> chex.Array:
         """Volume of the net bag closed by a fan across its open top collar."""
         origin = jnp.mean(positions, axis=0)
 

@@ -24,6 +24,23 @@ from sim_params_3d import SimParams3D
 from sim_state_3d import SimState3D
 
 
+@jax.custom_jvp
+def _differentiable_vector_norm(vector: chex.Array) -> chex.Array:
+    """Euclidean norm with its removable zero-vector derivative defined as zero."""
+    return jnp.sqrt(jnp.sum(vector**2, axis=-1))
+
+
+@_differentiable_vector_norm.defjvp
+def _differentiable_vector_norm_jvp(primals, tangents):
+    (vector,), (vector_tangent,) = primals, tangents
+    norm = _differentiable_vector_norm(vector)
+    derivative = jnp.sum(vector * vector_tangent, axis=-1) / jnp.maximum(
+        norm,
+        1e-12,
+    )
+    return norm, derivative
+
+
 @dataclass(frozen=True)
 class CageDynamicsConfig:
     """Physical and numerical settings for the reduced cage model."""
@@ -207,10 +224,45 @@ class FishCageDynamics:
         A semi-implicit Euler update is substepped because net and mooring
         stiffnesses generally have a shorter time scale than the water flow.
         """
+        return self._step_with_moorings(
+            cage,
+            water,
+            self.anchors,
+            self.mooring_rest_lengths,
+        )
+
+    @partial(jax.jit, static_argnums=0)
+    def step_with_moorings(
+        self,
+        cage: CageDynamicsState,
+        water: SimState3D,
+        anchors: chex.Array,
+        mooring_rest_lengths: chex.Array,
+    ) -> CageDynamicsState:
+        """Advance using differentiable, caller-supplied mooring geometry."""
+        return self._step_with_moorings(
+            cage,
+            water,
+            anchors,
+            mooring_rest_lengths,
+        )
+
+    def _step_with_moorings(
+        self,
+        cage: CageDynamicsState,
+        water: SimState3D,
+        anchors: chex.Array,
+        mooring_rest_lengths: chex.Array,
+    ) -> CageDynamicsState:
         dt = self.params.dt / self.config.structural_substeps
 
         def substep(state, _):
-            force = self._total_force(state, water)
+            force = self._total_force(
+                state,
+                water,
+                anchors=anchors,
+                mooring_rest_lengths=mooring_rest_lengths,
+            )
             acceleration = force / self.node_masses[:, None]
             velocity = state.velocities + dt * acceleration
             position = state.positions + dt * velocity
@@ -228,10 +280,22 @@ class FishCageDynamics:
         self,
         cage: CageDynamicsState,
         water: SimState3D,
+        anchors: chex.Array | None = None,
+        mooring_rest_lengths: chex.Array | None = None,
     ) -> chex.Array:
+        anchors = self.anchors if anchors is None else anchors
+        mooring_rest_lengths = (
+            self.mooring_rest_lengths
+            if mooring_rest_lengths is None
+            else mooring_rest_lengths
+        )
         force = self._screen_force(cage, water)
         force = force + self._structural_force(cage.positions)
-        force = force + self._mooring_force(cage.positions)
+        force = force + self._mooring_force(
+            cage.positions,
+            anchors,
+            mooring_rest_lengths,
+        )
         force = force - self.config.structural_damping * cage.velocities
 
         sinker_force = jnp.array([0.0, 0.0, -self.config.sinker_submerged_weight])
@@ -276,13 +340,16 @@ class FishCageDynamics:
             points[:, 1] - points[:, 0],
             points[:, 2] - points[:, 0],
         )
-        area = jnp.linalg.norm(area_vector, axis=1)
+        area = _differentiable_vector_norm(area_vector)
         normal = area_vector / jnp.maximum(area[:, None], 1e-8)
 
         normal_speed = jnp.sum(relative_velocity * normal, axis=1)
         normal_velocity = normal_speed[:, None] * normal
         tangential_velocity = relative_velocity - normal_velocity
-        tangential_speed = jnp.linalg.norm(tangential_velocity, axis=1)
+        # ||u_t|| u_t has a zero derivative at u_t=0, but differentiating
+        # jnp.linalg.norm alone there is undefined. The custom norm supplies
+        # that removable derivative without changing the force value.
+        tangential_speed = _differentiable_vector_norm(tangential_velocity)
 
         coefficient = 0.5 * self.config.fluid_density * self.config.net_solidity
         panel_force = coefficient * area[:, None] * (
@@ -323,29 +390,48 @@ class FishCageDynamics:
         force = force.at[second].add(-edge_force)
         return force
 
-    def _mooring_force(self, positions: chex.Array) -> chex.Array:
+    def _mooring_force(
+        self,
+        positions: chex.Array,
+        anchors: chex.Array,
+        mooring_rest_lengths: chex.Array,
+    ) -> chex.Array:
         """Extension-only axial force from cage attachment nodes to anchors."""
-        magnitude = self.mooring_tensions(positions)
+        magnitude = self.mooring_tensions(
+            positions,
+            anchors=anchors,
+            mooring_rest_lengths=mooring_rest_lengths,
+        )
         attachment = positions[self.mooring_node_ids]
-        delta = self.anchors - attachment
+        delta = anchors - attachment
         length = jnp.linalg.norm(delta, axis=1)
         mooring_force = magnitude[:, None] * delta / jnp.maximum(length[:, None], 1e-8)
         return jnp.zeros_like(positions).at[self.mooring_node_ids].add(mooring_force)
 
-    def mooring_tensions(self, positions: chex.Array) -> chex.Array:
+    def mooring_tensions(
+        self,
+        positions: chex.Array,
+        anchors: chex.Array | None = None,
+        mooring_rest_lengths: chex.Array | None = None,
+    ) -> chex.Array:
         """Return the extension-only tension magnitude of every mooring line."""
+        anchors = self.anchors if anchors is None else anchors
+        mooring_rest_lengths = (
+            self.mooring_rest_lengths
+            if mooring_rest_lengths is None
+            else mooring_rest_lengths
+        )
         attachment = positions[self.mooring_node_ids]
-        length = jnp.linalg.norm(self.anchors - attachment, axis=1)
+        length = jnp.linalg.norm(anchors - attachment, axis=1)
         strain = jnp.maximum(
-            (length - self.mooring_rest_lengths)
-            / jnp.maximum(self.mooring_rest_lengths, 1e-8),
+            (length - mooring_rest_lengths)
+            / jnp.maximum(mooring_rest_lengths, 1e-8),
             0.0,
         )
         return self.config.mooring_axial_rigidity * strain
 
     def _sample_surface(self, water: SimState3D, xy: chex.Array) -> chex.Array:
-        x_index, y_index = self._horizontal_indices(xy)
-        return water.eta[y_index, x_index]
+        return self._bilinear_sample(water.eta, xy)
 
     def _sample_velocity(
         self,
@@ -353,9 +439,12 @@ class FishCageDynamics:
         positions: chex.Array,
     ) -> chex.Array:
         """Sample cell-centred horizontal flow at moving panel centroids."""
-        x_index, y_index = self._horizontal_indices(positions[:, :2])
-        surface = water.eta[y_index, x_index]
-        depth = jnp.maximum(water.h[y_index, x_index] + surface, self.params.min_depth)
+        xy = positions[:, :2]
+        surface = self._bilinear_sample(water.eta, xy)
+        depth = jnp.maximum(
+            self._bilinear_sample(water.h, xy) + surface,
+            self.params.min_depth,
+        )
         relative_depth = jnp.clip((surface - positions[:, 2]) / depth, 0.0, 1.0)
         layer = jnp.clip(
             jnp.floor(relative_depth * self.params.nz).astype(jnp.int32),
@@ -365,25 +454,43 @@ class FishCageDynamics:
 
         u_cell = 0.5 * (water.u[:, :, :-1] + water.u[:, :, 1:])
         v_cell = 0.5 * (water.v[:, :-1, :] + water.v[:, 1:, :])
-        u = u_cell[layer, y_index, x_index]
-        v = v_cell[layer, y_index, x_index]
+        u = self._bilinear_sample(u_cell, xy, layer=layer)
+        v = self._bilinear_sample(v_cell, xy, layer=layer)
 
         # omega is a sigma-coordinate velocity, not physical vertical velocity.
         # The first cage model therefore uses horizontal water velocity only.
         return jnp.stack([u, v, jnp.zeros_like(u)], axis=1)
 
-    def _horizontal_indices(self, xy: chex.Array):
-        x_index = jnp.clip(
-            jnp.floor(xy[:, 0] / self.params.dx).astype(jnp.int32),
-            0,
-            self.params.nx - 1,
-        )
-        y_index = jnp.clip(
-            jnp.floor(xy[:, 1] / self.params.dy).astype(jnp.int32),
-            0,
-            self.params.ny - 1,
-        )
-        return x_index, y_index
+    def _bilinear_sample(
+        self,
+        field: chex.Array,
+        xy: chex.Array,
+        layer: chex.Array | None = None,
+    ) -> chex.Array:
+        """Sample cell-centred data while retaining gradients with respect to xy."""
+        x = jnp.clip(xy[:, 0] / self.params.dx - 0.5, 0.0, self.params.nx - 1.0)
+        y = jnp.clip(xy[:, 1] / self.params.dy - 0.5, 0.0, self.params.ny - 1.0)
+        x0 = jnp.floor(x).astype(jnp.int32)
+        y0 = jnp.floor(y).astype(jnp.int32)
+        x1 = jnp.minimum(x0 + 1, self.params.nx - 1)
+        y1 = jnp.minimum(y0 + 1, self.params.ny - 1)
+        wx = x - x0
+        wy = y - y0
+
+        if layer is not None:
+            f00 = field[layer, y0, x0]
+            f10 = field[layer, y0, x1]
+            f01 = field[layer, y1, x0]
+            f11 = field[layer, y1, x1]
+        else:
+            f00 = field[y0, x0]
+            f10 = field[y0, x1]
+            f01 = field[y1, x0]
+            f11 = field[y1, x1]
+
+        lower = f00 + wx * (f10 - f00)
+        upper = f01 + wx * (f11 - f01)
+        return lower + wy * (upper - lower)
 
     def _initial_radius(self):
         return self.reference_radius
