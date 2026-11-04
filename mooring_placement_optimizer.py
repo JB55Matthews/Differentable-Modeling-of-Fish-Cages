@@ -7,18 +7,19 @@ adding optimization logic to either model. The design variables are
     2. the cage centre y-coordinate, and
     3. one rotation angle for the regular four-anchor pattern.
 
-For every candidate design, the cage is first settled in calm water. The
-incident-wave simulation is then run and the four line tensions are evaluated
-at every hydrodynamic time step. The optimized objective is a smooth maximum
-of the combined line tension,
+For every candidate design, the cage is first settled in calm water. Three
+full-width incident waves are then released sequentially at configurable
+headings during one continuous simulation. The four line tensions are evaluated
+at every hydrodynamic time step. The optimized objective is a smooth maximum of
+the combined line tension over the complete run,
 
     J = tau log(mean_t exp(sum_i(T_i(t)) / tau)).
 
 As tau approaches zero this approaches max_t sum_i(T_i(t)), while remaining
 smooth enough for gradient descent. JAX differentiates through the complete
-cage settling and wave-driven structural trajectory. The one-way water
-solution does not depend on cage placement, so its gradient is stopped while
-its velocity field is still sampled by the differentiable cage model.
+cage settling and continuous wave-driven structural trajectory. The one-way
+water solution does not depend on cage placement, so its gradient is stopped
+while its velocity field is still sampled by the differentiable cage model.
 """
 
 from __future__ import annotations
@@ -33,7 +34,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import optax
 
-from breakwater_setup import create_initial_state, create_params, init_soliton_3d
+from breakwater_config import BreakwaterConfig
+from breakwater_setup import create_initial_state, create_params
+from directional_wave_3d import initialize_directional_wave, superimpose_wave
 from fish_farm import FishFarmLayout, create_default_single_cage_layout
 from fish_farm_diagnostics import FishCageDiagnostics
 from fish_farm_dynamics import (
@@ -61,6 +64,9 @@ class MooringPlacementOptimizationConfig:
     y_min: float = 15.0
     y_max: float = 65.0
     wave_x0: float = 35.0
+    wave_amplitude: float = BreakwaterConfig.WAVE_AMPLITUDE
+    wave_headings_degrees: tuple[float, float, float] = (0.0, 12.0, -12.0)
+    wave_spacing_seconds: float = 25.0
     settling_steps: int = 1500
     checkpoint_steps: int = 100
     learning_rate: float = 0.04
@@ -73,6 +79,24 @@ class MooringPlacementOptimizationConfig:
             raise ValueError("x_min must be less than x_max.")
         if self.y_min >= self.y_max:
             raise ValueError("y_min must be less than y_max.")
+        if self.wave_amplitude <= 0.0:
+            raise ValueError("wave_amplitude must be positive.")
+        if len(self.wave_headings_degrees) != 3:
+            raise ValueError("Exactly three wave headings are required.")
+        headings = np.asarray(self.wave_headings_degrees, dtype=float)
+        if not np.all(np.isfinite(headings)):
+            raise ValueError("Wave headings must be finite.")
+        if np.count_nonzero(np.isclose(headings, 0.0)) != 1:
+            raise ValueError("Wave headings must contain one straight-on case.")
+        if not (np.any(headings > 0.0) and np.any(headings < 0.0)):
+            raise ValueError("Wave headings must contain both off-angle directions.")
+        if self.wave_spacing_seconds <= 0.0:
+            raise ValueError("wave_spacing_seconds must be positive.")
+        if any(abs(heading) > 30.0 for heading in self.wave_headings_degrees):
+            raise ValueError(
+                "Wave headings must remain within 30 degrees because the y "
+                "boundaries are impermeable walls."
+            )
         if self.settling_steps < 0:
             raise ValueError("settling_steps cannot be negative.")
         if self.checkpoint_steps < 1:
@@ -110,6 +134,8 @@ class MooringPlacementOptimizationResult:
     domain_extent: tuple[float, float, float, float]
     search_bounds: tuple[float, float, float, float]
     simulation_time: np.ndarray
+    wave_headings_degrees: np.ndarray
+    wave_release_times: np.ndarray
 
 
 class MooringPlacementOptimizer:
@@ -146,10 +172,20 @@ class MooringPlacementOptimizer:
         self.calm_water = create_initial_state(self.params).replace(
             h=optimization_depth
         )
-        self.wave_water = init_soliton_3d(
-            self.calm_water,
-            self.params,
-            x0=self.config.wave_x0,
+        self.wave_pulses = tuple(
+            initialize_directional_wave(
+                self.calm_water,
+                self.params,
+                amplitude=self.config.wave_amplitude,
+                x0=self.config.wave_x0,
+                heading_degrees=heading,
+            )
+            for heading in self.config.wave_headings_degrees
+        )
+        self.wave_water = self.wave_pulses[0]
+        self.wave_release_steps = tuple(
+            int(round(index * self.config.wave_spacing_seconds / self.params.dt))
+            for index in range(len(self.wave_pulses))
         )
         self.cage_model, self.construction_state = create_single_cage_dynamics(
             self.layout,
@@ -295,6 +331,20 @@ class MooringPlacementOptimizer:
             )
         return state.replace(velocities=jnp.zeros_like(state.velocities))
 
+    def _inject_scheduled_waves(self, water, step_index):
+        """Inject later pulses without resetting the continuous water state."""
+        for pulse, release_step in zip(
+            self.wave_pulses[1:],
+            self.wave_release_steps[1:],
+        ):
+            water = jax.lax.cond(
+                step_index == release_step,
+                lambda current, pulse=pulse: superimpose_wave(current, pulse),
+                lambda current: current,
+                water,
+            )
+        return water
+
     def _make_objective(self, steps):
         if steps <= 0:
             raise ValueError("steps must be positive.")
@@ -306,13 +356,21 @@ class MooringPlacementOptimizer:
         full_chunks, remainder = divmod(steps, chunk_steps)
 
         def add_tension_statistics(carry, tensions):
-            water, cage, log_sum_exp, exact_peak, square_sum, line_peak = carry
+            (
+                water,
+                cage,
+                step_index,
+                log_sum_exp,
+                exact_peak,
+                square_sum,
+                line_peak,
+            ) = carry
             total_kn = jnp.sum(tensions) / 1000.0
-            scaled_total = total_kn / temperature
             return (
                 water,
                 cage,
-                jnp.logaddexp(log_sum_exp, scaled_total),
+                step_index,
+                jnp.logaddexp(log_sum_exp, total_kn / temperature),
                 jnp.maximum(exact_peak, total_kn),
                 square_sum + total_kn**2,
                 jnp.maximum(line_peak, tensions / 1000.0),
@@ -339,6 +397,7 @@ class MooringPlacementOptimizer:
             carry = (
                 self.wave_water,
                 cage,
+                jnp.asarray(0, dtype=jnp.int32),
                 initial_total_kn / temperature,
                 initial_total_kn,
                 initial_total_kn**2,
@@ -346,7 +405,8 @@ class MooringPlacementOptimizer:
             )
 
             def simulation_step(carry, _):
-                water, cage, _, _, _, _ = carry
+                water, cage, step_index, _, _, _, _ = carry
+                water = self._inject_scheduled_waves(water, step_index)
                 # The coupling is currently one-way. Water is therefore
                 # independent of the design and needs no reverse-mode graph.
                 water = jax.lax.stop_gradient(solver.step(water))
@@ -361,7 +421,15 @@ class MooringPlacementOptimizer:
                     anchors=anchors,
                     mooring_rest_lengths=rest_lengths,
                 )
-                carry = (water, cage, carry[2], carry[3], carry[4], carry[5])
+                carry = (
+                    water,
+                    cage,
+                    step_index + 1,
+                    carry[3],
+                    carry[4],
+                    carry[5],
+                    carry[6],
+                )
                 return add_tension_statistics(carry, tensions), tensions / 1000.0
 
             def simulation_chunk(carry, _):
@@ -392,7 +460,7 @@ class MooringPlacementOptimizer:
                 )
                 tension_segments.append(remainder_tensions)
 
-            _, _, log_sum_exp, exact_peak, square_sum, line_peak = carry
+            _, _, _, log_sum_exp, exact_peak, square_sum, line_peak = carry
             sample_count = steps + 1
             smooth_peak = temperature * (
                 log_sum_exp - jnp.log(jnp.asarray(sample_count))
@@ -420,7 +488,7 @@ class MooringPlacementOptimizer:
         steps,
         save_interval,
     ):
-        """Replay initial and best designs against one identical water run."""
+        """Replay both designs through the same continuous three-wave run."""
         if save_interval <= 0:
             raise ValueError("archive_save_interval must be positive.")
 
@@ -453,7 +521,7 @@ class MooringPlacementOptimizer:
         optimized = prepare_design(best_raw_design)
         water = self.wave_water
 
-        @partial(jax.jit, static_argnums=(7,))
+        @partial(jax.jit, static_argnums=(8,))
         def advance_chunk(
             water_state,
             initial_cage,
@@ -462,10 +530,15 @@ class MooringPlacementOptimizer:
             initial_rest_lengths,
             optimized_anchors,
             optimized_rest_lengths,
+            start_step,
             n_steps,
         ):
             def body(carry, _):
-                water_step, initial_step, optimized_step = carry
+                water_step, initial_step, optimized_step, step_index = carry
+                water_step = self._inject_scheduled_waves(
+                    water_step,
+                    step_index,
+                )
                 water_step = solver.step(water_step)
                 initial_step = model.step_with_moorings(
                     initial_step,
@@ -499,11 +572,21 @@ class MooringPlacementOptimizer:
                     optimized_tensions,
                     diagnostics.enclosed_volume(optimized_step.positions),
                 )
-                return (water_step, initial_step, optimized_step), output
+                return (
+                    water_step,
+                    initial_step,
+                    optimized_step,
+                    step_index + 1,
+                ), output
 
             return jax.lax.scan(
                 body,
-                (water_state, initial_cage, optimized_cage),
+                (
+                    water_state,
+                    initial_cage,
+                    optimized_cage,
+                    jnp.asarray(start_step, dtype=jnp.int32),
+                ),
                 None,
                 length=n_steps,
             )
@@ -543,13 +626,13 @@ class MooringPlacementOptimizer:
             chunk_sizes.append(steps % save_interval)
 
         print(
-            "  Recording initial/best forward comparison: "
+            "  Recording initial/best continuous three-wave comparison: "
             f"{steps} steps, water fields every {save_interval} steps",
             flush=True,
         )
         for chunk_size in chunk_sizes:
             (
-                (water, initial["cage"], optimized["cage"]),
+                (water, initial["cage"], optimized["cage"], _),
                 chunk_history,
             ) = advance_chunk(
                 water,
@@ -559,6 +642,7 @@ class MooringPlacementOptimizer:
                 initial["mooring_rest_lengths"],
                 optimized["anchors"],
                 optimized["mooring_rest_lengths"],
+                completed_steps,
                 chunk_size,
             )
             (
@@ -614,6 +698,17 @@ class MooringPlacementOptimizer:
         return {
             "coupling": "one-way; both cage designs share the same water trajectory",
             "water_save_interval": save_interval,
+            "wave_amplitude": self.config.wave_amplitude,
+            "wave_x0": self.config.wave_x0,
+            "wave_headings_degrees": np.asarray(
+                self.config.wave_headings_degrees,
+                dtype=float,
+            ),
+            "wave_release_steps": np.asarray(self.wave_release_steps),
+            "wave_release_times": (
+                np.asarray(self.wave_release_steps) * self.params.dt
+            ),
+            "wave_spacing_seconds": self.config.wave_spacing_seconds,
             "bathymetry": np.asarray(self.calm_water.h),
             "farm_layout": {"cages": self.layout.cages},
             "water_snapshots": water_snapshots,
@@ -645,6 +740,13 @@ class MooringPlacementOptimizer:
         """Run gradient descent and return the history plus the best design."""
         if epochs <= 0:
             raise ValueError("epochs must be positive.")
+        if steps <= self.wave_release_steps[-1]:
+            final_release_time = self.wave_release_steps[-1] * self.params.dt
+            raise ValueError(
+                "steps must extend beyond the third wave release at "
+                f"{final_release_time:.2f} s (step "
+                f"{self.wave_release_steps[-1]})."
+            )
 
         objective = self._make_objective(steps)
         schedule = optax.cosine_decay_schedule(
@@ -654,7 +756,7 @@ class MooringPlacementOptimizer:
         )
         optimizer = optax.chain(
             optax.clip_by_global_norm(1.0),
-            optax.sgd(schedule),
+            optax.adam(schedule),
         )
 
         @jax.jit
@@ -711,7 +813,18 @@ class MooringPlacementOptimizer:
             f"Steps: {steps} | Epochs: {epochs}"
         )
         print(
-            "  Objective: smooth max over time of the sum of four line tensions"
+            "  Objective: smooth max of combined line tension over one "
+            "continuous three-wave run"
+        )
+        print(
+            "  Wave sequence: "
+            + ", ".join(
+                f"{heading:+.1f} deg at {release * self.params.dt:.1f} s"
+                for heading, release in zip(
+                    self.config.wave_headings_degrees,
+                    self.wave_release_steps,
+                )
+            )
         )
 
         for epoch in range(epochs):
@@ -818,6 +931,13 @@ class MooringPlacementOptimizer:
                 self.config.y_max,
             ),
             simulation_time=np.arange(steps + 1) * self.params.dt,
+            wave_headings_degrees=np.asarray(
+                self.config.wave_headings_degrees,
+                dtype=float,
+            ),
+            wave_release_times=(
+                np.asarray(self.wave_release_steps) * self.params.dt
+            ),
         )
         if archive_path is not None:
             forward_comparison = self._run_forward_comparison(
@@ -836,9 +956,25 @@ class MooringPlacementOptimizer:
                 run_config={
                     "steps_per_epoch": steps,
                     "epochs": epochs,
-                    "optimizer": "Optax SGD with cosine decay",
-                    "objective": "smooth maximum combined mooring tension",
+                    "optimizer": "Optax Adam with cosine decay",
+                    "objective": (
+                        "smooth maximum combined mooring tension over one "
+                        "continuous three-wave run"
+                    ),
                     "wave_x0": self.config.wave_x0,
+                    "wave_amplitude": self.config.wave_amplitude,
+                    "wave_headings_degrees": self.config.wave_headings_degrees,
+                    "wave_release_steps": self.wave_release_steps,
+                    "wave_release_times": tuple(
+                        step * self.params.dt
+                        for step in self.wave_release_steps
+                    ),
+                    "wave_spacing_seconds": self.config.wave_spacing_seconds,
+                    "tension_history_axes": (
+                        "epoch",
+                        "time",
+                        "line",
+                    ),
                     "archive_save_interval": archive_save_interval,
                 },
                 forward_comparison=forward_comparison,
@@ -1010,6 +1146,7 @@ def run_mooring_placement_optimization(
     config: MooringPlacementOptimizationConfig | None = None,
     dynamics_config: CageDynamicsConfig | None = None,
     bathymetry_config: MooringOptimizationBathymetryConfig | None = None,
+    params=None,
     archive_path=None,
     archive_save_interval: int = 200,
 ):
@@ -1019,6 +1156,7 @@ def run_mooring_placement_optimization(
         config=config,
         dynamics_config=dynamics_config,
         bathymetry_config=bathymetry_config,
+        params=params,
     )
     result = optimizer.run(
         steps=steps,

@@ -9,7 +9,7 @@ class BreakwaterConfig:
     NZ = 12
     DX = 1.0
     DY = 1.0
-    DT = 0.02
+    DT = 0.002
     G = 9.81
     H0 = 12.0
     H_SHALLOW = 9.0
