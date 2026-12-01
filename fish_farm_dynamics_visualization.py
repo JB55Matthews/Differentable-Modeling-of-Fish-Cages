@@ -108,6 +108,18 @@ class FishCageDynamicsVisualizer:
         )
         self._draw_snapshot_xz(ax, snapshot, positions, initial)
 
+    def draw_snapshot_3d(self, ax, snapshot, show_initial=True):
+        """Draw one saved cage state on an existing 3D axis."""
+        if "cage_positions" not in snapshot:
+            raise ValueError("Snapshot does not contain moving-cage positions.")
+        initial = (
+            np.asarray(snapshot["cage_initial_positions"])
+            if show_initial
+            else None
+        )
+        self._draw_snapshot_3d(ax, snapshot, initial)
+        return ax
+
     def _draw_3d(self, ax, model, positions, h=None):
         topology = model.topology
         self._draw_net_surface(ax, positions, topology.triangles)
@@ -136,12 +148,18 @@ class FishCageDynamicsVisualizer:
         mooring_ids = np.asarray(snapshot["cage_mooring_node_ids"])
         anchors = np.asarray(snapshot["cage_anchors"])
 
-        self._draw_reference(ax, np.asarray(initial), ring_ids)
+        if initial is not None:
+            self._draw_reference(ax, np.asarray(initial), ring_ids)
         self._draw_net_surface(ax, positions, triangles)
         self._draw_structural_rings(ax, positions, ring_ids, top_ids, sinker_ids)
         self._draw_moorings(ax, positions, mooring_ids, anchors)
         self._draw_anchor_planes(ax, anchors)
-        self._format_3d(ax, np.vstack([positions, initial]), anchors)
+        plot_positions = (
+            positions
+            if initial is None
+            else np.vstack([positions, initial])
+        )
+        self._format_3d(ax, plot_positions, anchors)
 
     def _draw_net_surface(self, ax, positions, triangles):
         panels = Poly3DCollection(

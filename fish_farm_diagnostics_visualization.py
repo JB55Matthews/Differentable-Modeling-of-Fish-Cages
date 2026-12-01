@@ -31,9 +31,9 @@ class FishCageDiagnosticsVisualizer:
         ])
 
         fig, (ax_tension, ax_volume) = plt.subplots(
-            2,
             1,
-            figsize=(10, 8),
+            2,
+            figsize=(14, 5),
             sharex=True,
             constrained_layout=True,
         )
@@ -46,6 +46,7 @@ class FishCageDiagnosticsVisualizer:
                 label=f"M{line_index + 1}",
             )
         ax_tension.set_title("Mooring-line tension")
+        ax_tension.set_xlabel("Simulation time (s)")
         ax_tension.set_ylabel("Tension (N)")
         ax_tension.grid(True, alpha=0.3)
         ax_tension.legend(title="Mooring line", ncol=tensions.shape[1])
@@ -66,7 +67,7 @@ class FishCageDiagnosticsVisualizer:
         ax_volume.legend()
 
         if save_path:
-            fig.savefig(save_path, dpi=150)
+            fig.savefig(save_path, dpi=300, bbox_inches="tight")
             print(f"Saved: {save_path}")
         if show:
             plt.show()

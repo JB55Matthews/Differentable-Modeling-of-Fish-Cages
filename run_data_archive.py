@@ -317,6 +317,7 @@ def save_mooring_optimization_archive(
             "run_config": run_config,
             "units": {
                 "simulation_time": "s",
+                "batch_loss_kn": "kN",
                 "loss_kn": "kN",
                 "exact_peak_kn": "kN",
                 "rms_kn": "kN",

@@ -12,6 +12,120 @@ from fish_farm_dynamics_visualization import FishCageDynamicsVisualizer
 class BreakwaterVisualizer3D:
     """Plotting utilities for breakwater optimization and forward runs."""
 
+    def plot_coupled_evolution(
+        self,
+        snapshots,
+        params,
+        save_path="sim3d_time_evolution.png",
+        show=True,
+    ):
+        """Plot four matched water cross-sections and 3D cage states."""
+        cage_snapshots = [
+            snapshot for snapshot in snapshots
+            if "cage_positions" in snapshot
+        ]
+        if not cage_snapshots:
+            raise ValueError("Snapshots do not contain moving-cage positions.")
+        if len(cage_snapshots) < 4:
+            raise ValueError(
+                "At least four saved cage snapshots are required for the 2x4 figure."
+            )
+
+        frame_indices = np.rint(
+            np.linspace(0, len(cage_snapshots) - 1, 4)
+        ).astype(int)
+        selected = [cage_snapshots[index] for index in frame_indices]
+        h_bathy = np.asarray(build_bathymetry())
+        y_slice = params.ny // 2
+        x_centres = (np.arange(params.nx) + 0.5) * params.dx
+        x_edges = np.arange(params.nx + 1) * params.dx
+        sigma_edges = -np.arange(params.nz + 1) / params.nz
+        cage_visualizer = FishCageDynamicsVisualizer()
+
+        figure = plt.figure(
+            figsize=(20, 10),
+            constrained_layout=True,
+        )
+        grid = figure.add_gridspec(2, 4, height_ratios=(1.0, 1.15))
+        flow_axes = [figure.add_subplot(grid[0, column]) for column in range(4)]
+        cage_axes = [
+            figure.add_subplot(grid[1, column], projection="3d")
+            for column in range(4)
+        ]
+
+        color_mesh = None
+        for column, snapshot in enumerate(selected):
+            flow_axis = flow_axes[column]
+            u_xz = 0.5 * (
+                snapshot["u_all"][:, y_slice, :-1]
+                + snapshot["u_all"][:, y_slice, 1:]
+            )
+            eta_slice = snapshot["eta"][y_slice, :]
+            h_slice = h_bathy[y_slice, :]
+            total_depth = np.maximum(h_slice + eta_slice, 0.01)
+            depth_edges = np.interp(x_edges, x_centres, total_depth)
+            eta_edges = np.interp(x_edges, x_centres, eta_slice)
+            z_edges = (
+                eta_edges[None, :]
+                + sigma_edges[:, None] * depth_edges[None, :]
+            )
+            x_mesh = np.broadcast_to(x_edges[None, :], z_edges.shape)
+
+            color_mesh = flow_axis.pcolormesh(
+                x_mesh,
+                z_edges,
+                u_xz,
+                cmap="RdBu_r",
+                vmin=-2.0,
+                vmax=2.0,
+                shading="flat",
+            )
+            cage_visualizer.draw_snapshot_xsection(
+                flow_axis,
+                snapshot,
+                show_initial=False,
+            )
+            flow_axis.fill_between(
+                x_centres,
+                -h_slice,
+                -np.max(h_slice) - 1.0,
+                color="sienna",
+                alpha=0.7,
+            )
+            flow_axis.plot(x_centres, eta_slice, color="black", linewidth=1.0)
+            flow_axis.set_xlim(0.0, params.nx * params.dx)
+            flow_axis.set_ylim(-np.max(h_slice) - 0.5, 2.0)
+            flow_axis.set_title(f"t = {snapshot['time']:.1f} s")
+            flow_axis.set_xlabel("x (m)")
+            if column == 0:
+                flow_axis.set_ylabel("z (m)")
+
+            cage_axis = cage_axes[column]
+            cage_visualizer.draw_snapshot_3d(
+                cage_axis,
+                snapshot,
+                show_initial=True,
+            )
+            cage_axis.set_title(f"Cage at t = {snapshot['time']:.1f} s")
+
+        figure.colorbar(
+            color_mesh,
+            ax=flow_axes,
+            label="u velocity (m/s)",
+            shrink=0.82,
+            pad=0.015,
+        )
+        figure.suptitle("Flow evolution and corresponding cage deformation")
+
+        if save_path:
+            figure.savefig(save_path, dpi=300, bbox_inches="tight")
+            print(f"Saved: {save_path}")
+        if show:
+            plt.show()
+        else:
+            plt.close(figure)
+        return figure
+
     def plot_optimization_results(self, history, base_state):
         fig = plt.figure(figsize=(15, 8))
         gs = gridspec.GridSpec(2, 2, height_ratios=[1.2, 1])
@@ -82,6 +196,16 @@ class BreakwaterVisualizer3D:
         if n_snaps == 0:
             print("No snapshots to visualize.")
             return
+
+        if "cage_positions" in snapshots[-1]:
+            evolution_figure = self.plot_coupled_evolution(
+                snapshots,
+                params,
+            )
+            diagnostics_figure = None
+            if "cage_diagnostic_times" in snapshots[-1]:
+                diagnostics_figure = plot_cage_diagnostics(snapshots)
+            return evolution_figure, diagnostics_figure
 
         h_bathy = np.array(build_bathymetry())
         x = np.arange(BreakwaterConfig.NX) * BreakwaterConfig.DX
@@ -154,10 +278,7 @@ class BreakwaterVisualizer3D:
         plt.savefig("sim3d_time_evolution.png", dpi=150)
         plt.show()
 
-        if "cage_positions" in snapshots[-1]:
-            cage_visualizer.plot_motion(snapshots)
-        if "cage_diagnostic_times" in snapshots[-1]:
-            plot_cage_diagnostics(snapshots)
+        return fig2
 
 
 def plot_optimization_results(history, base_state):

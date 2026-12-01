@@ -61,6 +61,10 @@ class WaveHeightInverseConfig:
     minimum_tension_scale_kn: float = 0.05
     post_arrival_observation_seconds: float = 5.0
     print_every: int = 1
+    minimum_epochs: int = 15
+    convergence_patience: int = 8
+    convergence_relative_tolerance: float = 1.0e-4
+    convergence_absolute_tolerance: float = 1.0e-7
 
     def __post_init__(self):
         if len(self.wave_headings_degrees) != 3:
@@ -106,6 +110,19 @@ class WaveHeightInverseConfig:
             raise ValueError("post_arrival_observation_seconds cannot be negative.")
         if self.print_every < 1:
             raise ValueError("print_every must be positive.")
+        if self.minimum_epochs < 1:
+            raise ValueError("minimum_epochs must be positive.")
+        if self.convergence_patience < 1:
+            raise ValueError("convergence_patience must be positive.")
+        if self.convergence_relative_tolerance < 0.0:
+            raise ValueError("convergence_relative_tolerance cannot be negative.")
+        if self.convergence_absolute_tolerance < 0.0:
+            raise ValueError("convergence_absolute_tolerance cannot be negative.")
+        if (
+            self.convergence_relative_tolerance == 0.0
+            and self.convergence_absolute_tolerance == 0.0
+        ):
+            raise ValueError("At least one convergence tolerance must be positive.")
 
 
 @dataclass(frozen=True)
@@ -122,6 +139,8 @@ class WaveHeightInverseResult:
     wave_release_times: np.ndarray
     final_loss: float
     final_tension_rmse_kn: float
+    epochs_completed: int
+    converged: bool
 
 
 class WaveHeightInverseSolver:
@@ -412,6 +431,10 @@ class WaveHeightInverseSolver:
             "learning_rate": [],
         }
         best = None
+        convergence_reference_loss = None
+        epochs_without_significant_improvement = 0
+        epochs_completed = 0
+        converged = False
 
         print("--- Three-Wave Height Inverse Problem ---")
         print(
@@ -431,6 +454,12 @@ class WaveHeightInverseSolver:
         print(
             "  Hidden target heights: "
             + ", ".join(f"{value:.3f} m" for value in true_heights)
+        )
+        print(
+            f"  Early stopping: minimum {self.config.minimum_epochs} epochs, "
+            f"patience {self.config.convergence_patience}, relative tolerance "
+            f"{self.config.convergence_relative_tolerance:g}, absolute tolerance "
+            f"{self.config.convergence_absolute_tolerance:g}"
         )
 
         def record(
@@ -485,6 +514,8 @@ class WaveHeightInverseSolver:
                 schedule(epoch),
                 candidate_raw,
             )
+            epochs_completed = epoch + 1
+            current_loss = float(loss)
 
             if epoch % self.config.print_every == 0 or epoch == epochs - 1:
                 print(
@@ -496,16 +527,48 @@ class WaveHeightInverseSolver:
                     flush=True,
                 )
 
+            if convergence_reference_loss is None:
+                convergence_reference_loss = current_loss
+            elif epochs_completed < self.config.minimum_epochs:
+                convergence_reference_loss = min(
+                    convergence_reference_loss,
+                    current_loss,
+                )
+            else:
+                required_improvement = max(
+                    self.config.convergence_absolute_tolerance,
+                    self.config.convergence_relative_tolerance
+                    * max(abs(convergence_reference_loss), 1.0e-16),
+                )
+                if convergence_reference_loss - current_loss > required_improvement:
+                    convergence_reference_loss = current_loss
+                    epochs_without_significant_improvement = 0
+                else:
+                    epochs_without_significant_improvement += 1
+
+                if (
+                    epochs_without_significant_improvement
+                    >= self.config.convergence_patience
+                ):
+                    converged = True
+                    print(
+                        f"  Converged after {epochs_completed} epochs: loss failed "
+                        "to improve by the configured tolerance for "
+                        f"{self.config.convergence_patience} consecutive epochs.",
+                        flush=True,
+                    )
+                    break
+
         final_loss, (final_heights, final_rmse) = evaluate(raw_heights)
         zero_gradient = np.zeros(3, dtype=float)
         record(
-            epochs,
+            epochs_completed,
             final_loss,
             final_heights,
             final_rmse,
             zero_gradient,
             0.0,
-            schedule(epochs),
+            schedule(epochs_completed),
             raw_heights,
         )
         history = {key: np.asarray(values) for key, values in history.items()}
@@ -523,6 +586,8 @@ class WaveHeightInverseSolver:
             )
         )
         print(f"  Final four-line tension RMSE: {final_rmse:.5f} kN")
+        if not converged:
+            print(f"  Reached the maximum of {epochs} epochs.")
 
         return WaveHeightInverseResult(
             history=history,
@@ -538,6 +603,8 @@ class WaveHeightInverseSolver:
             wave_release_times=np.asarray(self.wave_release_steps) * self.params.dt,
             final_loss=float(best["loss"]),
             final_tension_rmse_kn=final_rmse,
+            epochs_completed=epochs_completed,
+            converged=converged,
         )
 
 
