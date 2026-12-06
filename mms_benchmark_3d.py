@@ -1,26 +1,29 @@
 """MMS convergence benchmark for the 3D hydrostatic solver.
 
-This file is intentionally separate from the application scripts. It uses only
-the public Solver3D.step API, then wraps that step with manufactured source
-terms so a known smooth solution is the target.
+The analytical sources make a smooth, nonzero flow steady in the continuous
+equations. Starting from that state, the same Solver3D.step used in the forward
+simulation advances each grid to the same final time. The benchmark uses a
+fixed time step and repeats the finest grid with half that step.
 
 Run:
     python mms_benchmark_3d.py
 
 Optional:
     python mms_benchmark_3d.py --resolutions 50 75 100 150
+    python mms_benchmark_3d.py --dt-scale 0.5
 
 Outputs:
     mms_3d_spatial_convergence.csv
     mms_3d_spatial_convergence.png
 
+Non-default time-step scales append a suffix, e.g. _dt0.5.
 The convergence plot is also shown interactively after it is saved.
 """
 from __future__ import annotations
 
 import argparse
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import jax
@@ -28,36 +31,36 @@ import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
 
+from kernels_3d import Kernels3D
 from sim_params_3d import SimParams3D
 from sim_state_3d import SimState3D
 from solver_3d import Solver3D
 
 
-DEFAULT_RESOLUTIONS = (50, 75, 100, 150)
+DEFAULT_RESOLUTIONS = (50, 75, 100, 140, 200, 280, 400)
 DEFAULT_OUTPUT_CSV = Path("mms_3d_spatial_convergence.csv")
 DEFAULT_OUTPUT_PLOT = Path("mms_3d_spatial_convergence.png")
+ERROR_KEYS = ("eta_l2", "u_l2", "v_l2", "total_l2")
+
+# On older JAX releases this context manager lives in jax.experimental.
+enable_x64 = getattr(jax, "enable_x64", None)
+if enable_x64 is None:
+    from jax.experimental import enable_x64
 
 
 @dataclass(frozen=True)
 class MMSConfig:
-    """Solver-like MMS defaults.
+    """Steady, smooth, fully wet horizontal convergence test."""
 
-    The 150 m by 60 m domain, 5 vertical layers, 1 m reference grid spacing,
-    0.002 s reference time step, 5 m depth, and viscosity match the current
-    3D solver setup. The time step scales as dx^2 during refinement so the
-    spatial convergence plot is not dominated by explicit time-stepping error.
-    """
     length_x: float = 150.0
     length_y: float = 60.0
     depth: float = 5.0
     gravity: float = 9.81
     nz: int = 5
-    reference_dx: float = 1.0
-    reference_dt: float = 0.002
+    dt: float = 0.002
     eta_amp: float = 0.25
     u_amp: float = 0.25
     v_amp: float = -0.20
-    frequency: float = 2.0
     final_time: float = 0.1
     nu_v: float = 0.001
     # Solver3D.step currently does not apply horizontal_diffusion, so this is
@@ -72,10 +75,10 @@ def shape_for_resolution(nx: int, cfg: MMSConfig):
     return nx, ny
 
 
-def timestep_for_grid(dx: float, dy: float, cfg: MMSConfig):
-    h = min(dx, dy)
-    target_dt = cfg.reference_dt * (h / cfg.reference_dx) ** 2
-    n_steps = max(1, int(np.ceil(cfg.final_time / target_dt)))
+def timestep(cfg: MMSConfig):
+    if not np.isfinite(cfg.dt) or cfg.dt <= 0.0:
+        raise ValueError("The MMS timestep must be finite and positive.")
+    n_steps = max(1, int(np.ceil(cfg.final_time / cfg.dt)))
     return cfg.final_time / n_steps, n_steps
 
 
@@ -97,57 +100,47 @@ def v_face_coords(params: SimParams3D):
     return jnp.meshgrid(x, y)
 
 
-def manufactured_values(x, y, t, cfg: MMSConfig):
-    """Exact eta/u/v and derivatives at arbitrary horizontal points."""
+def manufactured_values(x, y, cfg: MMSConfig):
+    """Exact steady eta/u/v and spatial derivatives at horizontal points."""
     pi = jnp.pi
     kx1 = pi / cfg.length_x
     ky1 = pi / cfg.length_y
     kx2 = 2.0 * pi / cfg.length_x
     ky2 = 2.0 * pi / cfg.length_y
-    wt = cfg.frequency * t
-
-    sin_wt = jnp.sin(wt)
-    cos_wt = jnp.cos(wt)
-
     sin_x1 = jnp.sin(kx1 * x)
-    cos_x1 = jnp.cos(kx1 * x)
     sin_y1 = jnp.sin(ky1 * y)
-    cos_y1 = jnp.cos(ky1 * y)
     sin_x2 = jnp.sin(kx2 * x)
     cos_x2 = jnp.cos(kx2 * x)
     sin_y2 = jnp.sin(ky2 * y)
     cos_y2 = jnp.cos(ky2 * y)
 
-    eta = cfg.eta_amp * sin_x1**2 * sin_y1**2 * cos_wt
-    eta_t = -cfg.eta_amp * cfg.frequency * sin_x1**2 * sin_y1**2 * sin_wt
-    eta_x = cfg.eta_amp * kx1 * jnp.sin(2.0 * kx1 * x) * sin_y1**2 * cos_wt
-    eta_y = cfg.eta_amp * ky1 * sin_x1**2 * jnp.sin(2.0 * ky1 * y) * cos_wt
+    eta = cfg.eta_amp * sin_x1**2 * sin_y1**2
+    eta_x = cfg.eta_amp * kx1 * sin_x2 * sin_y1**2
+    eta_y = cfg.eta_amp * ky1 * sin_x1**2 * sin_y2
 
-    u = cfg.u_amp * sin_x1**2 * sin_y2 * sin_wt
-    u_t = cfg.u_amp * cfg.frequency * sin_x1**2 * sin_y2 * cos_wt
-    u_x = cfg.u_amp * kx1 * jnp.sin(2.0 * kx1 * x) * sin_y2 * sin_wt
-    u_y = cfg.u_amp * sin_x1**2 * ky2 * cos_y2 * sin_wt
+    u = cfg.u_amp * sin_x1**2 * sin_y2
+    u_x = cfg.u_amp * kx1 * sin_x2 * sin_y2
+    u_y = cfg.u_amp * sin_x1**2 * ky2 * cos_y2
 
-    v = cfg.v_amp * sin_x2 * sin_y1**2 * sin_wt
-    v_t = cfg.v_amp * cfg.frequency * sin_x2 * sin_y1**2 * cos_wt
-    v_x = cfg.v_amp * kx2 * cos_x2 * sin_y1**2 * sin_wt
-    v_y = cfg.v_amp * sin_x2 * ky1 * jnp.sin(2.0 * ky1 * y) * sin_wt
+    v = cfg.v_amp * sin_x2 * sin_y1**2
+    v_x = cfg.v_amp * kx2 * cos_x2 * sin_y1**2
+    v_y = cfg.v_amp * sin_x2 * ky1 * sin_y2
 
     return {
-        "eta": eta, "eta_t": eta_t, "eta_x": eta_x, "eta_y": eta_y,
-        "u": u, "u_t": u_t, "u_x": u_x, "u_y": u_y,
-        "v": v, "v_t": v_t, "v_x": v_x, "v_y": v_y,
+        "eta": eta, "eta_x": eta_x, "eta_y": eta_y,
+        "u": u, "u_x": u_x, "u_y": u_y,
+        "v": v, "v_x": v_x, "v_y": v_y,
     }
 
 
-def exact_state(params: SimParams3D, cfg: MMSConfig, t) -> SimState3D:
+def exact_state(params: SimParams3D, cfg: MMSConfig) -> SimState3D:
     x_c, y_c = cell_center_coords(params)
     x_u, y_u = u_face_coords(params)
     x_v, y_v = v_face_coords(params)
 
-    eta = manufactured_values(x_c, y_c, t, cfg)["eta"]
-    u_2d = manufactured_values(x_u, y_u, t, cfg)["u"]
-    v_2d = manufactured_values(x_v, y_v, t, cfg)["v"]
+    eta = manufactured_values(x_c, y_c, cfg)["eta"]
+    u_2d = manufactured_values(x_u, y_u, cfg)["u"]
+    v_2d = manufactured_values(x_v, y_v, cfg)["v"]
 
     u = jnp.broadcast_to(u_2d[None, :, :], (params.nz, params.ny, params.nx + 1))
     v = jnp.broadcast_to(v_2d[None, :, :], (params.nz, params.ny + 1, params.nx))
@@ -155,39 +148,37 @@ def exact_state(params: SimParams3D, cfg: MMSConfig, t) -> SimState3D:
     omega = jnp.zeros((params.nz + 1, params.ny, params.nx))
     is_wet = jnp.ones((params.ny, params.nx))
 
-    return SimState3D(eta=eta, u=u, v=v, omega=omega, h=h, is_wet=is_wet)
+    state = SimState3D(eta=eta, u=u, v=v, omega=omega, h=h, is_wet=is_wet)
+    return apply_wall_boundaries(state)
 
 
-def manufactured_sources(params: SimParams3D, cfg: MMSConfig, t):
+def manufactured_sources(params: SimParams3D, cfg: MMSConfig):
     """Strong-form MMS source terms for the hydrostatic shallow-water system.
 
     The benchmark uses a depth-uniform velocity profile, so vertical advection
     and vertical diffusion vanish for the exact solution.
     """
     x_c, y_c = cell_center_coords(params)
-    c = manufactured_values(x_c, y_c, t, cfg)
+    c = manufactured_values(x_c, y_c, cfg)
     depth = cfg.depth + c["eta"]
 
     eta_source = (
-        c["eta_t"]
-        + c["u_x"] * depth + c["u"] * c["eta_x"]
+        c["u_x"] * depth + c["u"] * c["eta_x"]
         + c["v_y"] * depth + c["v"] * c["eta_y"]
     )
 
     x_u, y_u = u_face_coords(params)
-    uvals = manufactured_values(x_u, y_u, t, cfg)
+    uvals = manufactured_values(x_u, y_u, cfg)
     u_source_2d = (
-        uvals["u_t"]
-        + uvals["u"] * uvals["u_x"]
+        uvals["u"] * uvals["u_x"]
         + uvals["v"] * uvals["u_y"]
         + cfg.gravity * uvals["eta_x"]
     )
 
     x_v, y_v = v_face_coords(params)
-    vvals = manufactured_values(x_v, y_v, t, cfg)
+    vvals = manufactured_values(x_v, y_v, cfg)
     v_source_2d = (
-        vvals["v_t"]
-        + vvals["u"] * vvals["v_x"]
+        vvals["u"] * vvals["v_x"]
         + vvals["v"] * vvals["v_y"]
         + cfg.gravity * vvals["eta_y"]
     )
@@ -209,18 +200,36 @@ def apply_wall_boundaries(state: SimState3D) -> SimState3D:
     return state.replace(u=u, v=v)
 
 
-def forced_solver_step(solver: Solver3D, params: SimParams3D, cfg: MMSConfig, state: SimState3D, t):
-    """Advance one MMS-forced step using Solver3D.step as the unforced operator."""
-    state = solver.step(state)
-    eta_source, u_source, v_source = manufactured_sources(params, cfg, t)
+class _ManufacturedKernels(Kernels3D):
+    """Add the steady analytical sources to the production kernels."""
 
-    state = state.replace(
-        eta=state.eta + params.dt * eta_source,
-        u=state.u + params.dt * u_source,
-        v=state.v + params.dt * v_source,
-        omega=jnp.zeros_like(state.omega),
-    )
-    return apply_wall_boundaries(state)
+    def __init__(self, sources):
+        self.eta_source, self.u_source, self.v_source = sources
+
+    def pressure_gradient(self, state: SimState3D, params: SimParams3D):
+        # This hook supplies the additive momentum forcing before the velocity update.
+        pg_u, pg_v = super().pressure_gradient(state, params)
+        return pg_u + self.u_source, pg_v + self.v_source
+
+    def update_free_surface(self, state: SimState3D, params: SimParams3D) -> SimState3D:
+        state = super().update_free_surface(state, params)
+        return state.replace(eta=state.eta + params.dt * self.eta_source)
+
+
+def advance_to_final(initial, sources, params, n_steps):
+    solver = Solver3D(params)
+    solver.kernels = _ManufacturedKernels(sources)
+
+    @jax.jit
+    def advance(state):
+        def body(_, carry):
+            carry = solver.step(carry)
+            # The manufactured equations are depth-uniform; sigma transport is not tested.
+            return carry.replace(omega=jnp.zeros_like(carry.omega))
+
+        return jax.lax.fori_loop(0, n_steps, body, state)
+
+    return advance(initial)
 
 
 def l2_rms_error(actual, exact):
@@ -235,11 +244,12 @@ def state_errors(actual: SimState3D, exact: SimState3D):
     return eta_err, u_err, v_err, total
 
 
-def run_resolution(nx: int, cfg: MMSConfig):
+@enable_x64(True)
+def run_resolution(nx: int, cfg: MMSConfig, *, check_timestep=False):
     nx, ny = shape_for_resolution(nx, cfg)
     dx = cfg.length_x / nx
     dy = cfg.length_y / ny
-    dt, n_steps = timestep_for_grid(dx, dy, cfg)
+    dt, n_steps = timestep(cfg)
 
     params = SimParams3D(
         nx=nx,
@@ -252,23 +262,21 @@ def run_resolution(nx: int, cfg: MMSConfig):
         nu_v=cfg.nu_v,
         nu_h=cfg.nu_h,
     )
-    solver = Solver3D(params)
-    initial = exact_state(params, cfg, 0.0)
+    exact = exact_state(params, cfg)
+    sources = manufactured_sources(params, cfg)
+    final = advance_to_final(exact, sources, params, n_steps)
+    errors = tuple(float(error) for error in state_errors(final, exact))
+    if not np.all(np.isfinite(errors)):
+        raise FloatingPointError(f"Non-finite MMS errors on the {nx}x{ny} grid.")
 
-    @jax.jit
-    def advance(state):
-        def body(carry, step_idx):
-            t = step_idx * params.dt
-            return forced_solver_step(solver, params, cfg, carry, t), None
-
-        final_state, _ = jax.lax.scan(body, state, jnp.arange(n_steps))
-        return final_state
-
-    final = advance(initial)
-    final.eta.block_until_ready()
-
-    exact = exact_state(params, cfg, cfg.final_time)
-    eta_err, u_err, v_err, total_err = state_errors(final, exact)
+    dt_check = ("", "", "", "")
+    if check_timestep:
+        finer_time = advance_to_final(exact, sources, params.replace(dt=dt / 2), 2 * n_steps)
+        differences = state_errors(final, finer_time)
+        dt_check = tuple(
+            float(diff) / error if error > 0.0 else float("nan")
+            for diff, error in zip(differences, errors)
+        )
 
     return {
         "nx": nx,
@@ -277,10 +285,8 @@ def run_resolution(nx: int, cfg: MMSConfig):
         "h": max(dx, dy),
         "dt": dt,
         "steps": n_steps,
-        "eta_l2": float(eta_err),
-        "u_l2": float(u_err),
-        "v_l2": float(v_err),
-        "total_l2": float(total_err),
+        **dict(zip(ERROR_KEYS, errors)),
+        **{f"{key}_dt_check": value for key, value in zip(ERROR_KEYS, dt_check)},
     }
 
 
@@ -316,9 +322,9 @@ def plot_convergence(rows, path: Path):
         slope = convergence_slope(h, errors)
         ax.loglog(h, errors, marker=marker, linewidth=2, label=f"{label} slope={slope:.2f}")
 
-    ax.set_xlabel("Grid spacing h")
+    ax.set_xlabel("Grid spacing h (m)")
     ax.set_ylabel("L2 RMS error")
-    ax.set_title("3D Solver MMS Spatial Convergence")
+    ax.set_title("Horizontal Spatial Convergence (MMS)")
     ax.grid(True, which="both", alpha=0.3)
     ax.legend()
     fig.tight_layout()
@@ -336,22 +342,43 @@ def parse_args():
         default=DEFAULT_RESOLUTIONS,
         help="x-cell counts for the 150 m by 60 m domain; y-cells keep the same aspect ratio",
     )
+    parser.add_argument(
+        "--dt-scale",
+        type=float,
+        default=1.0,
+        help="multiplier for the fixed benchmark timestep",
+    )
     args = parser.parse_args()
     if len(args.resolutions) < 2:
         parser.error("provide at least two resolutions for a convergence fit")
+    if not np.isfinite(args.dt_scale) or args.dt_scale <= 0:
+        parser.error("--dt-scale must be finite and positive")
     return args
 
 
-def main(resolutions=DEFAULT_RESOLUTIONS):
-    cfg = MMSConfig()
+def main(resolutions=DEFAULT_RESOLUTIONS, dt_scale=1.0):
+    resolutions = sorted(set(resolutions))
+    if len(resolutions) < 2:
+        raise ValueError("Provide at least two distinct grid resolutions.")
+    cfg = replace(MMSConfig(), dt=MMSConfig.dt * dt_scale)
+    suffix = "" if dt_scale == 1.0 else f"_dt{dt_scale:g}"
+    csv_path = DEFAULT_OUTPUT_CSV.with_stem(DEFAULT_OUTPUT_CSV.stem + suffix)
+    plot_path = DEFAULT_OUTPUT_PLOT.with_stem(DEFAULT_OUTPUT_PLOT.stem + suffix)
 
     rows = []
     print(
-        f"3D solver MMS benchmark: domain={cfg.length_x:g}m x {cfg.length_y:g}m, "
-        f"nz={cfg.nz}, H0={cfg.depth:g}m, dt={cfg.reference_dt:g}s at 1m"
+        f"Steady horizontal MMS (float64): domain={cfg.length_x:g}m x {cfg.length_y:g}m, "
+        f"nz={cfg.nz}, H0={cfg.depth:g}m, dt={timestep(cfg)[0]:g}s on every grid"
     )
     for n in resolutions:
-        row = run_resolution(nx=n, cfg=cfg)
+        row = run_resolution(nx=n, cfg=cfg, check_timestep=n == resolutions[-1])
+        for key in ERROR_KEYS:
+            previous = rows[-1] if rows else None
+            row[f"{key}_order"] = (
+                convergence_slope([previous["h"], row["h"]], [previous[key], row[key]])
+                if previous is not None
+                else ""
+            )
         rows.append(row)
         print(
             f"grid={row['nx']:4d}x{row['ny']:<4d} h={row['h']:.4e} "
@@ -360,12 +387,31 @@ def main(resolutions=DEFAULT_RESOLUTIONS):
             f"v={row['v_l2']:.4e} total={row['total_l2']:.4e}",
             flush=True,
         )
+        if len(rows) > 1:
+            orders = ", ".join(
+                f"{field}={row[f'{key}_order']:.2f}"
+                for field, key in zip(("eta", "u", "v", "combined"), ERROR_KEYS)
+            )
+            print(f"  order from previous grid: {orders}", flush=True)
 
-    write_csv(rows, DEFAULT_OUTPUT_CSV)
-    plot_convergence(rows, DEFAULT_OUTPUT_PLOT)
-    print(f"Saved {DEFAULT_OUTPUT_CSV}")
-    print(f"Saved {DEFAULT_OUTPUT_PLOT}")
+    changes = [rows[-1][f"{key}_dt_check"] for key in ERROR_KEYS]
+    print(
+        "Finest grid, halving dt: RMS solution change as a fraction of the MMS error "
+        + ", ".join(
+            f"{field}={change:.2%}"
+            for field, change in zip(("eta", "u", "v", "combined"), changes)
+        ),
+        flush=True,
+    )
+    if not all(0 <= change <= 0.1 for change in changes[:3]):
+        print("Warning: time-step sensitivity exceeds 10% for at least one field.")
+
+    write_csv(rows, csv_path)
+    plot_convergence(rows, plot_path)
+    print(f"Saved {csv_path}")
+    print(f"Saved {plot_path}")
 
 
 if __name__ == "__main__":
-    main(parse_args().resolutions)
+    args = parse_args()
+    main(args.resolutions, args.dt_scale)

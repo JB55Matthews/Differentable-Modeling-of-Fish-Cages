@@ -31,9 +31,12 @@ from pathlib import Path
 
 import jax
 import jax.numpy as jnp
+import matplotlib.patheffects as path_effects
 import matplotlib.pyplot as plt
 import numpy as np
 import optax
+from matplotlib.collections import LineCollection
+from matplotlib.lines import Line2D
 
 from breakwater_config import BreakwaterConfig
 from breakwater_setup import create_initial_state, create_params
@@ -1206,10 +1209,11 @@ def plot_mooring_placement_optimization(
     epochs = np.arange(history["loss_kn"].shape[0])
     colors = plt.rcParams["axes.prop_cycle"].by_key()["color"][:3]
     labels = [f"Cage {index + 1}" for index in range(3)]
-    fig = plt.figure(figsize=(18, 10))
-    grid = fig.add_gridspec(2, 6, height_ratios=(1.2, 1.0))
+    fig = plt.figure(figsize=(18, 12), layout="constrained")
+    grid = fig.add_gridspec(2, 6, height_ratios=(1.6, 1.0))
     loss_axis = fig.add_subplot(grid[0, :3])
-    terrain = fig.add_subplot(grid[0, 3:])
+    placement_grid = grid[0, 3:].subgridspec(2, 1, height_ratios=(3.0, 1.2))
+    terrain = fig.add_subplot(placement_grid[0])
     x_axis = fig.add_subplot(grid[1, :2])
     y_axis = fig.add_subplot(grid[1, 2:4])
     rotation_axis = fig.add_subplot(grid[1, 4:])
@@ -1234,19 +1238,23 @@ def plot_mooring_placement_optimization(
         aspect="auto",
         cmap="viridis_r",
     )
+
+    start_centers = np.column_stack((history["center_x"][0], history["center_y"][0]))
+    best_centers = np.column_stack((result.best_center_x, result.best_center_y))
     for candidate_index, (label, color) in enumerate(zip(labels, colors)):
         terrain.plot(
             history["center_x"][:, candidate_index],
             history["center_y"][:, candidate_index],
             color=color,
             linewidth=2.0,
-            marker=".",
-            markersize=4,
+            path_effects=[
+                path_effects.Stroke(linewidth=3.2, foreground="white", alpha=0.75),
+                path_effects.Normal(),
+            ],
             label=label,
         )
         terrain.scatter(
-            history["center_x"][0, candidate_index],
-            history["center_y"][0, candidate_index],
+            *start_centers[candidate_index],
             facecolor="white",
             edgecolor=color,
             marker="o",
@@ -1254,8 +1262,7 @@ def plot_mooring_placement_optimization(
             zorder=4,
         )
         terrain.scatter(
-            result.best_center_x[candidate_index],
-            result.best_center_y[candidate_index],
+            *best_centers[candidate_index],
             color=color,
             edgecolor="black",
             marker="*",
@@ -1269,7 +1276,7 @@ def plot_mooring_placement_optimization(
             x_max - x_min,
             y_max - y_min,
             fill=False,
-            color="white",
+            edgecolor="white",
             linestyle="--",
             linewidth=1.0,
             label="Search region",
@@ -1280,9 +1287,74 @@ def plot_mooring_placement_optimization(
     terrain.set_title("Placement paths over the optimization seabed")
     terrain.set_xlim(result.domain_extent[0], result.domain_extent[1])
     terrain.set_ylim(result.domain_extent[2], result.domain_extent[3])
-    terrain.legend(fontsize=8, loc="best")
+    handles, _ = terrain.get_legend_handles_labels()
+    start_key = Line2D(
+        [], [], color="0.3", linestyle="none", marker="o", markersize=5,
+        markerfacecolor="white", label="Start",
+    )
+    best_key = Line2D(
+        [], [], color="0.3", linestyle="none", marker="*", markersize=8,
+        label="Best design",
+    )
+    terrain.legend(
+        handles=[*handles, start_key, best_key],
+        fontsize=8,
+        ncol=2,
+        loc="best",
+    )
     colorbar = fig.colorbar(terrain_image, ax=terrain, fraction=0.046, pad=0.04)
     colorbar.set_label("Depth (m)")
+
+    # Translate each plan to its own cage centre; keep orientation and scale fixed.
+    centers = np.stack((start_centers, best_centers))
+    attachments = np.stack(
+        (history["attachment_xy"][0], result.best_attachment_xy)
+    ) - centers[:, :, None, :]
+    anchors = np.stack(
+        (history["anchors"][0, :, :, :2], result.best_anchors[:, :, :2])
+    ) - centers[:, :, None, :]
+    rotations = np.stack((history["rotation_degrees"][0], result.best_rotation_degrees))
+    plan_limit = 1.12 * max(np.abs(anchors).max(), np.abs(attachments).max())
+    plan_grid = placement_grid[1].subgridspec(2, 3, height_ratios=(0.15, 1.0))
+    plan_heading = fig.add_subplot(plan_grid[0, :])
+    plan_heading.set_axis_off()
+    plan_heading.text(
+        0.5, 0.5, "Mooring plans (cage-centred, same scale)",
+        ha="center", va="center", transform=plan_heading.transAxes,
+    )
+    for candidate_index, (label, color) in enumerate(zip(labels, colors)):
+        axis = fig.add_subplot(plan_grid[1, candidate_index])
+        axis.set_title(label, color=color, fontsize=10)
+        axis.set_xlim(-2.2 * plan_limit, 2.2 * plan_limit)
+        axis.set_ylim(-plan_limit, 1.3 * plan_limit)
+        axis.set_aspect("equal")
+        axis.set_axis_off()
+        for stage, (stage_label, linestyle, marker) in enumerate(
+            (("Start", ":", "D"), ("Best", "--", "X"))
+        ):
+            center_x = (-1.1 if stage == 0 else 1.1) * plan_limit
+            offset = (center_x, 0.0)
+            attach_xy = attachments[stage, candidate_index] + offset
+            anchor_xy = anchors[stage, candidate_index] + offset
+            axis.add_collection(
+                LineCollection(
+                    np.stack((attach_xy, anchor_xy), axis=1),
+                    colors=color,
+                    linewidths=1.6,
+                    linestyles=linestyle,
+                )
+            )
+            axis.scatter(*attach_xy.T, color=color, s=8)
+            axis.scatter(*anchor_xy.T, color=color, marker=marker, s=27)
+            axis.plot(
+                center_x, 0, marker="o" if stage == 0 else "*", color="0.25",
+                markerfacecolor="white" if stage == 0 else "0.25", markersize=5,
+            )
+            axis.text(
+                center_x, 1.15 * plan_limit,
+                f"{stage_label} {rotations[stage, candidate_index]:+.0f}$^{{\\circ}}$",
+                ha="center", va="center", fontsize=8,
+            )
 
     def plot_design_component(axis, values, ylabel, title):
         for candidate_index, (label, color) in enumerate(zip(labels, colors)):
@@ -1318,7 +1390,6 @@ def plot_mooring_placement_optimization(
     )
 
     fig.suptitle("Three-cage mooring placement optimization")
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.98))
     fig.savefig(path, dpi=180)
     if show:
         plt.show(block=True)

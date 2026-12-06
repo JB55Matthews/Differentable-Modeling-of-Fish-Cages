@@ -5,6 +5,15 @@ from sim_params_3d import SimParams3D
 from sim_state_3d import SimState3D
 
 
+def _face_depths(depth):
+    depth_x = jnp.pad(depth, ((0, 0), (1, 1)), mode="edge")
+    depth_y = jnp.pad(depth, ((1, 1), (0, 0)), mode="edge")
+    return (
+        0.5 * (depth_x[:, :-1] + depth_x[:, 1:]),
+        0.5 * (depth_y[:-1, :] + depth_y[1:, :]),
+    )
+
+
 class ContinuityKernels3D:
     """Free-surface and diagnostic omega kernels for the 3D solver."""
 
@@ -23,29 +32,9 @@ class ContinuityKernels3D:
         eta = state.eta
         u_bar, v_bar = self.depth_averaged_velocity(state, params)
 
-        u_p = (u_bar + jnp.abs(u_bar)) * 0.5
-        u_n = (u_bar - jnp.abs(u_bar)) * 0.5
-
-        eta_pad_x = jnp.pad(eta, ((0, 0), (1, 1)))
-        eta_L = eta_pad_x[:, :-1]
-        eta_R = eta_pad_x[:, 1:]
-
-        h_pad_x = jnp.pad(state.h, ((0, 0), (1, 1)), mode="edge")
-        h_avg_x = (h_pad_x[:, :-1] + h_pad_x[:, 1:]) * 0.5
-
-        flux_x = (u_p * eta_L + u_n * eta_R) + (u_bar * h_avg_x)
-
-        v_p = (v_bar + jnp.abs(v_bar)) * 0.5
-        v_n = (v_bar - jnp.abs(v_bar)) * 0.5
-
-        eta_pad_y = jnp.pad(eta, ((1, 1), (0, 0)))
-        eta_D = eta_pad_y[:-1, :]
-        eta_U = eta_pad_y[1:, :]
-
-        h_pad_y = jnp.pad(state.h, ((1, 1), (0, 0)), mode="edge")
-        h_avg_y = (h_pad_y[:-1, :] + h_pad_y[1:, :]) * 0.5
-
-        flux_y = (v_p * eta_D + v_n * eta_U) + (v_bar * h_avg_y)
+        D_at_u, D_at_v = _face_depths(D)
+        flux_x = D_at_u * u_bar
+        flux_y = D_at_v * v_bar
 
         vol_avail = D * (params.dx * params.dy)
         max_out = vol_avail * 0.95
@@ -81,11 +70,7 @@ class ContinuityKernels3D:
         D = self.compute_depth(state)
         dsigma = 1.0 / params.nz
 
-        D_pad_x = jnp.pad(D, ((0, 0), (1, 1)), mode="edge")
-        D_at_u = (D_pad_x[:, :-1] + D_pad_x[:, 1:]) * 0.5
-
-        D_pad_y = jnp.pad(D, ((1, 1), (0, 0)), mode="edge")
-        D_at_v = (D_pad_y[:-1, :] + D_pad_y[1:, :]) * 0.5
+        D_at_u, D_at_v = _face_depths(D)
 
         u_bar, v_bar = self.depth_averaged_velocity(state, params)
         flux_x_bar = D_at_u * u_bar
