@@ -51,33 +51,19 @@ class AdvectionKernels3D:
         )
 
     def vertical_advection(self, state: SimState3D, params: SimParams3D):
-        """Momentum vertical advection in sigma coordinates: -omega*q_sigma."""
-        dsigma = 1.0 / params.nz
-
-        omega = state.omega
-        u = state.u
-        v = state.v
+        """Centered momentum advection in advective form: -omega*q_sigma."""
+        # Sigma decreases as the layer index increases.
+        sigma_step = -1.0 / params.nz
+        # Enforce impermeable sigma interfaces before averaging to layer centers.
+        interfaces = state.omega.at[0].set(0.0).at[-1].set(0.0)
+        omega = 0.5 * (interfaces[:-1] + interfaces[1:])
 
         omega_pad_x = jnp.pad(omega, ((0, 0), (0, 0), (1, 1)), mode="edge")
         omega_at_u = (omega_pad_x[:, :, :-1] + omega_pad_x[:, :, 1:]) * 0.5
-
-        omega_int_u = omega_at_u[1:-1]
-        u_above = u[:-1]
-        u_below = u[1:]
-
-        flux_u = jnp.where(omega_int_u < 0, u_above, u_below) * omega_int_u
-        flux_u_full = jnp.pad(flux_u, ((1, 1), (0, 0), (0, 0)))
-        vadv_u = (flux_u_full[:-1] - flux_u_full[1:]) / dsigma
-
         omega_pad_y = jnp.pad(omega, ((0, 0), (1, 1), (0, 0)), mode="edge")
         omega_at_v = (omega_pad_y[:, :-1, :] + omega_pad_y[:, 1:, :]) * 0.5
 
-        omega_int_v = omega_at_v[1:-1]
-        v_above = v[:-1]
-        v_below = v[1:]
-
-        flux_v = jnp.where(omega_int_v < 0, v_above, v_below) * omega_int_v
-        flux_v_full = jnp.pad(flux_v, ((1, 1), (0, 0), (0, 0)))
-        vadv_v = (flux_v_full[:-1] - flux_v_full[1:]) / dsigma
-
-        return vadv_u, vadv_v
+        return (
+            -omega_at_u * _centered_derivative(state.u, sigma_step, axis=0),
+            -omega_at_v * _centered_derivative(state.v, sigma_step, axis=0),
+        )

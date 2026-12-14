@@ -87,7 +87,7 @@ class ForwardSimulation3D:
         initial_state = state
 
         print(f"Running 3D simulation: {BreakwaterConfig.NX}x{BreakwaterConfig.NY}x{BreakwaterConfig.NZ} grid, {steps} steps")
-        print(f"  dt={BreakwaterConfig.DT}, dx={BreakwaterConfig.DX}, H0={BreakwaterConfig.H0}")
+        print(f"  dt={self.params.dt}, dx={self.params.dx}, H0={BreakwaterConfig.H0}")
 
         snapshots = []
         solver = self.solver
@@ -272,8 +272,12 @@ def run_simulation(
     cage_dynamics_config: CageDynamicsConfig | None = None,
     initial_wave=True,
     archive_path=None,
+    *,
+    params=None,
 ):
+    """Run the forward simulation with default or supplied solver parameters."""
     return ForwardSimulation3D(
+        params=params,
         farm_layout=farm_layout,
         move_cage=move_cage,
         cage_dynamics_config=cage_dynamics_config,

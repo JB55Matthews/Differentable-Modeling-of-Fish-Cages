@@ -18,8 +18,13 @@ class BreakwaterVisualizer3D:
         params,
         save_path="sim3d_time_evolution.png",
         show=True,
+        *,
+        frame_times=None,
     ):
-        """Plot four matched water cross-sections and 3D cage states."""
+        """Plot four matched water and cage states at the nearest saved times.
+
+        Use None for the final entry in frame_times to show the last snapshot.
+        """
         cage_snapshots = [
             snapshot for snapshot in snapshots
             if "cage_positions" in snapshot
@@ -31,9 +36,24 @@ class BreakwaterVisualizer3D:
                 "At least four saved cage snapshots are required for the 2x4 figure."
             )
 
-        frame_indices = np.rint(
-            np.linspace(0, len(cage_snapshots) - 1, 4)
-        ).astype(int)
+        if frame_times is None:
+            frame_indices = np.rint(
+                np.linspace(0, len(cage_snapshots) - 1, 4)
+            ).astype(int)
+        else:
+            if len(frame_times) != 4:
+                raise ValueError("Provide four frame times for the 2x4 figure.")
+            saved_times = np.asarray([snapshot["time"] for snapshot in cage_snapshots])
+            targets = np.asarray([
+                saved_times[-1] if time is None else time for time in frame_times
+            ], dtype=float)
+            if not np.all(np.isfinite(targets)):
+                raise ValueError("Frame times must be finite.")
+            frame_indices = np.argmin(
+                np.abs(saved_times[None, :] - targets[:, None]), axis=1
+            )
+            if np.any(np.diff(frame_indices) <= 0):
+                raise ValueError("Frame times must select four distinct snapshots in order.")
         selected = [cage_snapshots[index] for index in frame_indices]
         h_bathy = np.asarray(build_bathymetry())
         y_slice = params.ny // 2
@@ -191,7 +211,7 @@ class BreakwaterVisualizer3D:
         plt.show()
         print("Saved: optimization_3d_results.png")
 
-    def visualize_3d_results(self, snapshots, params):
+    def visualize_3d_results(self, snapshots, params, *, frame_times=None):
         n_snaps = len(snapshots)
         if n_snaps == 0:
             print("No snapshots to visualize.")
@@ -201,6 +221,7 @@ class BreakwaterVisualizer3D:
             evolution_figure = self.plot_coupled_evolution(
                 snapshots,
                 params,
+                frame_times=frame_times,
             )
             diagnostics_figure = None
             if "cage_diagnostic_times" in snapshots[-1]:
@@ -285,5 +306,7 @@ def plot_optimization_results(history, base_state):
     return BreakwaterVisualizer3D().plot_optimization_results(history, base_state)
 
 
-def visualize_3d_results(snapshots, params):
-    return BreakwaterVisualizer3D().visualize_3d_results(snapshots, params)
+def visualize_3d_results(snapshots, params, *, frame_times=None):
+    return BreakwaterVisualizer3D().visualize_3d_results(
+        snapshots, params, frame_times=frame_times
+    )
